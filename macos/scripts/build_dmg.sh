@@ -14,7 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(cd "$MACOS_DIR/.." && pwd)"
-DEFAULT_VERSION="$(defaults read "$MACOS_DIR/Info.plist" CFBundleShortVersionString 2>/dev/null || echo 0.4.0)"
+DEFAULT_VERSION="$(plutil -extract CFBundleShortVersionString raw "$MACOS_DIR/Info.plist")"
 VERSION="${1:-$DEFAULT_VERSION}"
 DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
