@@ -23,7 +23,7 @@ fi
 MLX_PKG="$(bash "$PROJECT_ROOT/scripts/fetch_mlx.sh")"
 MLX_DIR="$MLX_PKG/share/cmake/MLX"
 if [[ ! -f "$MLX_DIR/MLXConfig.cmake" ]]; then
-  echo "MLXConfig.cmake not found under $MLX_DIR. Ensure mlx==0.32.5 is installed." >&2
+  echo "MLXConfig.cmake not found under $MLX_DIR. Check the native MLX 0.32.5 archive and build cache." >&2
   exit 1
 fi
 

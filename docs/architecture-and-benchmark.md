@@ -8,7 +8,7 @@ The SwiftUI menu bar app captures mono PCM at 16 kHz. [NativeEngine](../macos/So
 
 ## Builds
 
-The source installer checks out sglang-omni beside the repo when no checkout exists. The MLX Metal 0.32.5 distribution is a ZIP-compatible wheel. [fetch_mlx.sh](../scripts/fetch_mlx.sh) verifies the pinned SHA-256, then extracts headers, CMake metadata and native Metal libraries into the build cache. No package installation or interpreter is involved. A custom llama.cpp tag requires a matching SHA-256. Packaging uses the release executable reported by SwiftPM for that architecture.
+The source installer checks out sglang-omni beside the repo when no checkout exists. The MLX Metal 0.32.5 distribution is a ZIP-compatible wheel. [fetch_mlx.sh](../scripts/fetch_mlx.sh) verifies the pinned SHA-256, then extracts headers, CMake metadata and native Metal libraries into the build cache. No package installation or interpreter is involved. The ignored .build cache can include unused upstream scripts from the SDK and CMake dependencies. A custom llama.cpp tag requires a matching SHA-256. Packaging uses the release executable reported by SwiftPM for that architecture.
 
 ## Measurements
 
