@@ -344,41 +344,45 @@ actor NativeASRSupervisor {
         ws: URLSessionWebSocketTask,
         timeoutSeconds: Double
     ) async throws -> String {
-        try await withThrowingTaskGroup(of: String.self) { group in
-            group.addTask {
-                while true {
-                    try Task.checkCancellation()
-                    let msg = try await ws.receive()
-                    guard case .string(let txt) = msg,
-                          let data = txt.data(using: .utf8),
-                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                          let mtype = obj["type"] as? String
-                    else { continue }
+        try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: String.self) { group in
+                group.addTask {
+                    while true {
+                        try Task.checkCancellation()
+                        let msg = try await ws.receive()
+                        guard case .string(let txt) = msg,
+                              let data = txt.data(using: .utf8),
+                              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                              let mtype = obj["type"] as? String
+                        else { continue }
 
-                    if mtype == "transcription_session.updated" {
-                        return (obj["session_id"] as? String) ?? ""
-                    }
-                    if mtype == "error" {
-                        throw NSError(
-                            domain: "SottoASR",
-                            code: 4,
-                            userInfo: [NSLocalizedDescriptionKey: "Realtime session.update error: \(txt)"]
-                        )
+                        if mtype == "transcription_session.updated" {
+                            return (obj["session_id"] as? String) ?? ""
+                        }
+                        if mtype == "error" {
+                            throw NSError(
+                                domain: "SottoASR",
+                                code: 4,
+                                userInfo: [NSLocalizedDescriptionKey: "Realtime session.update error: \(txt)"]
+                            )
+                        }
                     }
                 }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    ws.cancel(with: .goingAway, reason: nil)
+                    throw NSError(
+                        domain: "SottoASR",
+                        code: -12,
+                        userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for ASR realtime handshake."]
+                    )
+                }
+                let sessionID = try await group.next()!
+                group.cancelAll()
+                return sessionID
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                ws.cancel(with: .goingAway, reason: nil)
-                throw NSError(
-                    domain: "SottoASR",
-                    code: -12,
-                    userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for ASR realtime handshake."]
-                )
-            }
-            let sessionID = try await group.next()!
-            group.cancelAll()
-            return sessionID
+        } onCancel: {
+            ws.cancel(with: .goingAway, reason: nil)
         }
     }
 

@@ -477,12 +477,8 @@ final class AppController: ObservableObject {
         // Stop mic and drain final tail; AudioCapture guarantees all earlier onPCMChunk callbacks
         // have already returned before `stopAndDrainTailAsync()` completes.
         let finalTail = await audio.stopAndDrainTailAsync()
+        guard dictationSessionID == sessionID else { return }
         finishPCMSink(trailingChunk: finalTail)
-
-        guard dictationSessionID == sessionID else {
-            isFinalizing = false
-            return
-        }
 
         // Obtain the session, awaiting cold startup / model download if still in progress
         // (never silently dropping audio after a hard 15s cutoff; user can press Esc anytime).
@@ -493,31 +489,28 @@ final class AppController: ObservableObject {
         } else if let pendingTask = sessionStartTask {
             do {
                 let started = try await pendingTask.value
-                sessionStartTask = nil
                 guard dictationSessionID == sessionID else {
                     await started.cancel()
-                    isFinalizing = false
                     return
                 }
+                sessionStartTask = nil
                 activeSession = nil
                 sess = started
             } catch is CancellationError {
+                guard dictationSessionID == sessionID else { return }
                 sessionStartTask = nil
-                if dictationSessionID == sessionID {
-                    clearDictationStatusText()
-                    isFinalizing = false
-                    hudPhase = .hidden
-                    hud.hide()
-                }
+                clearDictationStatusText()
+                isFinalizing = false
+                hudPhase = .hidden
+                hud.hide()
                 return
             } catch {
+                guard dictationSessionID == sessionID else { return }
                 sessionStartTask = nil
-                if dictationSessionID == sessionID {
-                    clearDictationStatusText()
-                    isFinalizing = false
-                    showErrorToast("Dictation failed: \(error.localizedDescription)")
-                    await refreshStatus()
-                }
+                clearDictationStatusText()
+                isFinalizing = false
+                showErrorToast("Dictation failed: \(error.localizedDescription)")
+                await refreshStatus()
                 return
             }
         } else {
@@ -537,10 +530,10 @@ final class AppController: ObservableObject {
 
         do {
             let result = try await commitTask.value
+            guard dictationSessionID == sessionID else { return }
             activeCommitTask = nil
             activeSession = nil
             isFinalizing = false
-            guard dictationSessionID == sessionID else { return }
             clearDictationStatusText()
 
             let cleanText = result.cleanText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -558,19 +551,18 @@ final class AppController: ObservableObject {
             }
             await refreshStatus()
         } catch is CancellationError {
-            activeCommitTask = nil
-            activeSession = nil
-            isFinalizing = false
-            if dictationSessionID == sessionID {
-                clearDictationStatusText()
-                hudPhase = .hidden
-                hud.hide()
-            }
-        } catch {
-            activeCommitTask = nil
-            activeSession = nil
-            isFinalizing = false
             guard dictationSessionID == sessionID else { return }
+            activeCommitTask = nil
+            activeSession = nil
+            isFinalizing = false
+            clearDictationStatusText()
+            hudPhase = .hidden
+            hud.hide()
+        } catch {
+            guard dictationSessionID == sessionID else { return }
+            activeCommitTask = nil
+            activeSession = nil
+            isFinalizing = false
             clearDictationStatusText()
             showErrorToast("Dictation failed: \(error.localizedDescription)")
             await refreshStatus()

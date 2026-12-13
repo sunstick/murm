@@ -8,9 +8,13 @@ import Foundation
 /// - Completion sentinel (`.sotto_complete`) so partial multi-file downloads are never mistaken as complete
 /// - Proper `withTaskCancellationHandler` propagation to `URLSessionDownloadTask`
 actor HFModelStore {
+    private enum InFlightKey: Hashable, Sendable {
+        case directory(String)
+        case gguf(String)
+    }
+
     private let session: URLSession
-    private var inFlightDirs: [String: Task<URL, Error>] = [:]
-    private var inFlightGGUFs: [String: Task<URL, Error>] = [:]
+    private var inFlight: [InFlightKey: InFlightDownload] = [:]
 
     private static let completeMarkerFile = ".sotto_complete"
 
@@ -21,27 +25,66 @@ actor HFModelStore {
         self.session = URLSession(configuration: cfg)
     }
 
+    private func deduplicated(
+        key: InFlightKey,
+        operation: @escaping @Sendable () async throws -> URL
+    ) async throws -> URL {
+        try Task.checkCancellation()
+
+        let download: InFlightDownload
+        let waiterID: UUID
+        if let existing = inFlight[key], let reserved = existing.tryReserveWaiter() {
+            download = existing
+            waiterID = reserved
+        } else {
+            let downloadID = UUID()
+            let created = InFlightDownload(id: downloadID) { [weak self] in
+                Task { [weak self] in
+                    await self?.removeInFlight(key: key, id: downloadID)
+                }
+            }
+            guard let reserved = created.tryReserveWaiter() else {
+                throw CancellationError()
+            }
+            inFlight[key] = created
+            let task = Task<URL, Error> {
+                do {
+                    let url = try await operation()
+                    created.complete(with: .success(url))
+                    return url
+                } catch {
+                    created.complete(with: .failure(error))
+                    throw error
+                }
+            }
+            created.setTask(task)
+            download = created
+            waiterID = reserved
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                download.attachContinuation(waiterID: waiterID, continuation: cont)
+            }
+        } onCancel: {
+            download.cancelWaiter(waiterID: waiterID)
+        }
+    }
+
+    private func removeInFlight(key: InFlightKey, id: UUID) {
+        if inFlight[key]?.id == id {
+            inFlight.removeValue(forKey: key)
+        }
+    }
+
     // MARK: - MLX Directory Repo (e.g. `mlx-community/Qwen3-ASR-1.7B-4bit`)
 
     func resolveModelDirectory(
         repo: String,
         onStatus: (@Sendable (String) -> Void)? = nil
     ) async throws -> URL {
-        if let existing = inFlightDirs[repo] {
-            return try await existing.value
-        }
-
-        let task = Task<URL, Error> {
+        try await deduplicated(key: .directory(repo)) {
             try await self.performResolveModelDirectory(repo: repo, onStatus: onStatus)
-        }
-        inFlightDirs[repo] = task
-        do {
-            let url = try await task.value
-            inFlightDirs.removeValue(forKey: repo)
-            return url
-        } catch {
-            inFlightDirs.removeValue(forKey: repo)
-            throw error
         }
     }
 
@@ -109,22 +152,8 @@ actor HFModelStore {
         filename: String,
         onStatus: (@Sendable (String) -> Void)? = nil
     ) async throws -> URL {
-        let key = "\(repo)::\(filename)"
-        if let existing = inFlightGGUFs[key] {
-            return try await existing.value
-        }
-
-        let task = Task<URL, Error> {
+        try await deduplicated(key: .gguf("\(repo)::\(filename)")) {
             try await self.performResolveGGUFFile(repo: repo, filename: filename, onStatus: onStatus)
-        }
-        inFlightGGUFs[key] = task
-        do {
-            let url = try await task.value
-            inFlightGGUFs.removeValue(forKey: key)
-            return url
-        } catch {
-            inFlightGGUFs.removeValue(forKey: key)
-            throw error
         }
     }
 
@@ -339,6 +368,138 @@ actor HFModelStore {
 
     private nonisolated func shortRepoName(_ repo: String) -> String {
         repo.split(separator: "/").last.map(String.init) ?? repo
+    }
+}
+
+/// Waiter-counted deduplicated download handle.
+///
+/// Guarantees:
+/// - Cancelling a single waiter wakes that caller immediately with `CancellationError` without
+///   disrupting other concurrent waiters for the same key.
+/// - Cancelling the last active waiter cancels the underlying download `Task` (propagating to
+///   `FastFileDownloader` / `URLSessionDownloadTask`) and notifies `HFModelStore` to evict the key.
+/// - Every attached `CheckedContinuation` is resumed strictly once regardless of cancellation/completion race order.
+private final class InFlightDownload: @unchecked Sendable {
+    let id: UUID
+    private let lock = NSLock()
+    private let onDeactivate: @Sendable () -> Void
+
+    private var activeWaiters: Set<UUID> = []
+    private var cancelledWaiters: Set<UUID> = []
+    private var continuations: [UUID: CheckedContinuation<URL, Error>] = [:]
+    private var task: Task<URL, Error>?
+    private var result: Result<URL, Error>?
+    private var isCancelled = false
+
+    init(id: UUID, onDeactivate: @escaping @Sendable () -> Void) {
+        self.id = id
+        self.onDeactivate = onDeactivate
+    }
+
+    func tryReserveWaiter() -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard result == nil, !isCancelled else { return nil }
+        let waiterID = UUID()
+        activeWaiters.insert(waiterID)
+        return waiterID
+    }
+
+    func setTask(_ task: Task<URL, Error>) {
+        let shouldCancel: Bool
+        lock.lock()
+        if isCancelled {
+            shouldCancel = true
+        } else if result == nil {
+            self.task = task
+            shouldCancel = false
+        } else {
+            shouldCancel = false
+        }
+        lock.unlock()
+
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    func attachContinuation(waiterID: UUID, continuation: CheckedContinuation<URL, Error>) {
+        let immediateResult: Result<URL, Error>?
+        lock.lock()
+        if cancelledWaiters.remove(waiterID) != nil {
+            immediateResult = .failure(CancellationError())
+        } else if let completed = result {
+            immediateResult = completed
+        } else {
+            continuations[waiterID] = continuation
+            immediateResult = nil
+        }
+        lock.unlock()
+
+        if let immediateResult {
+            continuation.resume(with: immediateResult)
+        }
+    }
+
+    func cancelWaiter(waiterID: UUID) {
+        let cont: CheckedContinuation<URL, Error>?
+        let taskToCancel: Task<URL, Error>?
+        let shouldDeactivate: Bool
+
+        lock.lock()
+        if activeWaiters.remove(waiterID) != nil {
+            cont = continuations.removeValue(forKey: waiterID)
+            if cont == nil {
+                cancelledWaiters.insert(waiterID)
+            }
+            if activeWaiters.isEmpty && result == nil && !isCancelled {
+                isCancelled = true
+                result = .failure(CancellationError())
+                taskToCancel = task
+                task = nil
+                shouldDeactivate = true
+            } else {
+                taskToCancel = nil
+                shouldDeactivate = false
+            }
+        } else {
+            cont = nil
+            taskToCancel = nil
+            shouldDeactivate = false
+        }
+        lock.unlock()
+
+        cont?.resume(throwing: CancellationError())
+        taskToCancel?.cancel()
+        if shouldDeactivate {
+            onDeactivate()
+        }
+    }
+
+    func complete(with finalResult: Result<URL, Error>) {
+        let pendingContinuations: [CheckedContinuation<URL, Error>]
+        let shouldDeactivate: Bool
+
+        lock.lock()
+        if result == nil {
+            result = finalResult
+            activeWaiters.removeAll()
+            pendingContinuations = Array(continuations.values)
+            continuations.removeAll()
+            task = nil
+            shouldDeactivate = true
+        } else {
+            pendingContinuations = []
+            shouldDeactivate = false
+        }
+        lock.unlock()
+
+        for cont in pendingContinuations {
+            cont.resume(with: finalResult)
+        }
+        if shouldDeactivate {
+            onDeactivate()
+        }
     }
 }
 
