@@ -23,13 +23,13 @@
 - **Hold to talk anywhere** — Hold Right Option (`⌥`), speak, and release. Clean text pastes straight into Slack, Cursor, Mail, Chrome, or Notes without overwriting your clipboard.
 - **Cleans up natural speech** — Strips filler words (*"um"*, *"uh"*, *"嗯"*, *"那个"*), resolves mid-sentence self-corrections (*"3pm, wait no, 4pm"* → *"4pm"*), and handles Chinese + English code-switching smoothly.
 - **Edit selected text with your voice** — Highlight any text, hold `⌥ + ⇧`, and say *"rewrite as a concise email"* or *"translate to English"* to replace it in place.
-- **100% local, private & free** — No cloud APIs, no accounts, no subscriptions. Everything runs on your Mac's Apple Silicon and automatically unloads from memory when idle.
+- **Local by default** — Recognition and cleanup run on your Mac. An optional remote cleanup endpoint must be configured explicitly.
 
 ---
 
 ## Install
 
-**Requirements:** Apple Silicon Mac (`M1` / `M2` / `M3` / `M4`) · macOS 14+ · 16 GB RAM recommended (8 GB supported via Low-RAM Mode) · ~4 GB free disk space.
+**Requirements:** Apple Silicon Mac (`M1` / `M2` / `M3` / `M4`) · macOS 14+ · 16 GB RAM recommended. Allow room for the app, approximately 4 GB of models, and the recording limits below.
 
 ### Option 1 · Download `.dmg` Installer (Recommended)
 
@@ -45,34 +45,28 @@ Zero Homebrew, zero Python, zero Xcode, and zero compiling required.
 4. Click the **`waveform`** icon in the top macOS menu bar:
    - Click **Grant** to allow **Microphone** access.
    - Click **Grant Accessibility** for single-key hold-to-talk + auto-paste (personal Mac), **or** click **Use Clipboard Mode** on locked-down corporate / MDM Macs (uses zero-permission **`⌥ + Space`** + ready chime + `⌘V`).
-   - Click **Start & Warm** — on first run, Sotto downloads ~3 GB of quantized local models once into `~/.cache/huggingface/hub`.
+   - Click **Start & Warm** — on first run, Sotto downloads the default models into `~/.sotto/models`, reusing compatible Hugging Face cache files.
    - Once the status dot turns green, hold your hotkey anywhere to dictate!
 
 <details>
-<summary>Option 2 · Build from Source (For Developers &amp; CLI Users)</summary>
+<summary>Option 2 · Build from source</summary>
 
-Requires [Homebrew](https://brew.sh) and Xcode Command Line Tools (no full Xcode app needed):
+Use Apple Silicon, Xcode Command Line Tools, CMake and Ninja.
 
 ```bash
-xcode-select --install
-brew install uv cmake ninja ffmpeg
-
+xcode-select --install  # if needed
+brew install cmake ninja
 git clone https://github.com/sunstick/sotto.git
 cd sotto
-bash scripts/install.sh
+bash scripts/install.sh --no-install
+open macos/dist/Sotto.app
 ```
 
-- **Slow HuggingFace connection / Mainland China**: prefix with `HF_ENDPOINT=https://hf-mirror.com bash scripts/install.sh`.
-- **Add `sotto` CLI to `PATH`**:
-  ```bash
-  mkdir -p ~/.local/bin && ln -sf "$(pwd)/.venv/bin/sotto" ~/.local/bin/sotto
-  ```
-- **Package a self-contained `.dmg`**:
-  ```bash
-  bash macos/scripts/build_dmg.sh
-  ```
+- Run `bash scripts/install.sh` without the flag to install the app. Quit the existing copy first. Choose **Start & Warm** inside Sotto to download models.
+- To package a self-contained disk image, run `bash macos/scripts/build_dmg.sh`. Use `SOTTO_DIST_DIR` with an absolute path to isolate a test build.
+- The build downloads pinned MLX native files, sglang-omni and llama.cpp. It requires no Python interpreter or virtual environment. Set `SGLANG_OMNI_DIR` to reuse an existing source checkout.
 - **Keep macOS permissions across local rebuilds**: ad-hoc signatures reset TCC permissions on recompile. Create a self-signed **Code Signing** certificate named `Sotto Dev` in **Keychain Access → Certificate Assistant → Create a Certificate…**, then run `bash macos/scripts/build_app.sh --install`.
-- **Reclaim ~400 MB of C++/Swift build intermediates**: `rm -rf .build macos/.build`.
+- **Remove local C++/Swift build intermediates**: `rm -rf .build macos/.build`.
 
 </details>
 
@@ -101,96 +95,47 @@ Click the **`waveform`** icon in the menu bar to:
 
 ---
 
+## Local history and recording retention
+
+Open **Recordings & Storage** in the menu bar to turn recording on or off, set limits, check the last save, or delete recent audio by recording, date or all at once. Choose **Save Changes** to apply settings immediately. Lowering limits can delete older WAVs. Deleting recent audio keeps text history and separately archived copies.
+
+By default, the native app keeps up to **2 GB** of local WAVs for **180 days** under `~/.sotto/recordings/`. It prunes oldest first and skips new audio if saving it would leave less than **2 GB** free. Turning recording off lets existing files expire. Cancelled dictations are discarded. A committed dictation whose inference fails can still retain audio and a failure label. No background AI review runs.
+
+History in `~/.sotto/sotto.db` includes app/window context, style, glossary, model and prompt versions, raw transcript, text before snippet expansion and final output. Treat both history and audio as sensitive.
+
+For direct edits to `~/.sotto/config.json`, relaunch the app after saving. Units are decimal MB.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `save_recent_audio` | `true` | Save new WAVs |
+| `recent_audio_retention_days` | `180` | Maximum age |
+| `recent_audio_max_mb` | `2000` | Rolling audio budget |
+| `recent_audio_min_free_mb` | `2000` | Disk space reserved |
+| `recent_audio_max_files` | omitted | Optional legacy cap, removable in settings |
+
+Setting the age, audio budget or file count to zero clears tracked rolling recordings at launch. To pause capture without clearing them, use `save_recent_audio`.
+
+The optional [Refine workflow](bench/README.md) runs separately. Archived cases have separate retention.
+
 ## FAQ & Uninstall
 
-- **macOS says *"Sotto is damaged"* or *"Apple could not verify Sotto"***  
+- **macOS says *"Sotto is damaged"* or *"Apple could not verify Sotto"***
   Sotto is an open-source indie build without a paid Apple notarization certificate. Run `xattr -cr /Applications/Sotto.app` (or `~/Applications/Sotto.app`) once in Terminal, then open it again.
 
-- **Corporate / MDM Mac without admin access or Accessibility permission**  
+- **Corporate / MDM Mac without admin access or Accessibility permission**
   Drag `Sotto.app` into `~/Applications` instead of `/Applications`, then click **Use Clipboard Mode** in the menu bar. Sotto will use Carbon `RegisterEventHotKey` (`⌥ + Space`) with zero system permissions required.
 
-- **Low-RAM Mode for 8 GB Macs (~2.3 GB instead of ~3.4 GB)**  
-  Set `"llm_model_repo": "mlx-community/Qwen3-1.7B-4bit"` in `~/.sotto/config.json`, then click **Stop** → **Start & Warm** in the menu bar (switch back to `"mlx-community/Qwen3-4B-Instruct-2507-4bit"` anytime).
+- **Lower memory use**
+  Choose Raw mode and unload the LLM. For a smaller cleanup model set both `llm_gguf_repo` and `llm_gguf_file` in `~/.sotto/config.json` and relaunch. The old `llm_model_repo` setting no longer controls the app.
 
-- **Uninstall completely**  
-  ```bash
-  curl -fsSL -X POST http://127.0.0.1:18765/v1/shutdown 2>/dev/null || true
-  osascript -e 'tell application "Sotto" to quit' 2>/dev/null || true
-  rm -rf /Applications/Sotto.app ~/Applications/Sotto.app ~/.sotto
-  # Optional: also delete cached HuggingFace models (~3 GB)
-  # rm -rf ~/.cache/huggingface/hub/models--mlx-community--Qwen3-*
-  ```
+- **Uninstall**
+  Quit Sotto and move the app to Trash. Keep `~/.sotto` to retain history, recordings, vocabulary, settings and model downloads. Removing that directory also removes archived cases. Hugging Face caches may be shared by other apps.
 
----
+## Architecture and migration
 
-## Under the Hood
+The menu bar app supervises two native workers directly. See the [runtime overview](docs/architecture-and-benchmark.md) and [benchmark instructions](bench/README.md).
 
-Sotto pairs [`sglang-omni`](https://github.com/sgl-project/sglang-omni)'s native C++ MLX speech runtime (`qwen3_asr_server`) with a KV-prefix-cached MLX LLM worker (`sotto.llm_worker`), coordinated by a lightweight local daemon (`sottod`) serving both `Sotto.app` (`127.0.0.1:18765`) and the `sotto` CLI (`~/.sotto/sottod.sock`).
-
-```text
-[Sotto.app (Native SwiftUI Menu Bar)  |  sotto CLI]
-          │  HTTP + WS /v1/dictate/stream (16kHz mono PCM16)
-          ▼
-[sottod — Local Orchestrator Daemon (~40 MB)]
-   • Supervises workers via JSON stdin/stdout handshake (--supervised)
-   • Idle auto-unload watchdog (LLM 10m → ASR 20m) & SQLite store
-   ├── Stage 1 · ASR: sglang_omni_mlx `qwen3_asr_server` (C++ / Metal MLX)
-   │                  Qwen3-ASR-0.6B-4bit (~736 MB) · /v1/realtime + Final Reuse
-   └── Stage 2 · LLM: `sotto.llm_worker` (MLX · 3-slot LRU KV prefix cache)
-                      Qwen3-4B-Instruct-2507-4bit (~2.57 GB) · Clause pipelining
-```
-
-### Real-Hardware Benchmarks (Apple M2 · 16 GB)
-
-See [docs/architecture-and-benchmark.md](docs/architecture-and-benchmark.md) for the full architecture RFC, model comparisons (`Qwen3-ASR-0.6B`, `Qwen3-ASR-1.7B`, `SenseVoiceSmall`, `Whisper-large-v3-turbo`), and engineering notes.
-
-| Scenario (`Qwen3-ASR-0.6B-4bit` + `Qwen3-4B-Instruct-2507-4bit`) | Baseline (No KV / No Pipeline) | **Sotto (Realtime + KV Cache + Clause Pipeline)** |
-| :--- | :---: | :---: |
-| Live stream · 4.5s bilingual (`clean`) | 3,486 ms | **`934 ms`** (ASR 183 ms + LLM 751 ms) |
-| Live stream · 11.8s filler & self-correction (`clean`) | 3,928 ms | **`2,029 ms`** (ASR 370 ms + LLM 1,655 ms) |
-| Live stream · **25.1s long dictation** (`pipeline=True`, 4/4 clauses) | 4,412 ms (LLM 3,740 ms) | **`1,659 ms`** (**LLM 200 ms** — 2.66× E2E speedup) |
-| Voice Command Mode (`sotto cmd`, warm KV prefix) | — | **`881 ms`** |
-| Offline file · 4.5s bilingual (`raw` mode, no LLM) | 246 ms | **`250 ms`** |
-| Active unified memory (`top MEM`, 3 LRU prefixes) | — | **`3.35–3.58 GB`** (drops to **`0.78 GB`** after unloading LLM) |
-
-<details>
-<summary>CLI Reference &amp; Reproducing Benchmarks</summary>
-
-> Note: macOS binds CLI microphone permission to the host terminal app (`tmux` may attach to the wrong host); prefer **`Sotto.app`** for everyday dictation.
-
-```bash
-# Daemon lifecycle & model selection
-sotto up --warm
-sotto up --llm-model mlx-community/Qwen3-1.7B-4bit   # 8 GB Low-RAM profile
-sotto status
-sotto unload --target llm
-sotto down
-
-# Personal dictionary & voice snippets (shared with Sotto.app in ~/.sotto/sotto.db)
-sotto dict add "sglang-omni"
-sotto dict list
-sotto snippet add "my email" "you@example.com"
-sotto snippet list
-
-# Terminal dictation, file transcription, and Voice Command Mode
-sotto rec --style chat
-sotto rec --mode raw
-sotto file path/to/recording.wav --mode clean --style email --copy
-sotto cmd --from-clipboard
-sotto history -n 10
-
-# Benchmarks & live E2E integration tests
-python bench/generate_clips.py
-python bench/bench_asr.py
-python bench/bench_llm.py
-python bench/bench_e2e.py
-python tests/test_e2e_phase1.py
-python tests/test_e2e_phase2.py
-```
-
-</details>
-
----
+The standalone `sotto` CLI, `sottod`, its Unix socket and the port 18765 API have been retired. Existing app settings, history, dictionary and snippets remain in place. Remove obsolete shell aliases or symlinks if you created them. Stop any running legacy daemon before retiring its environment. Scripts that depend on file dictation or the old HTTP API require migration. The benchmark runner does not provide those public interfaces.
 
 ## License
 

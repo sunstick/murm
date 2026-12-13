@@ -17,9 +17,8 @@ PROJECT_ROOT="$(cd "$MACOS_DIR/.." && pwd)"
 DEFAULT_VERSION="$(defaults read "$MACOS_DIR/Info.plist" CFBundleShortVersionString 2>/dev/null || echo 0.4.0)"
 VERSION="${1:-$DEFAULT_VERSION}"
 DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
-MLX_VERSION="${SOTTO_MLX_VERSION:-0.32.5}"
 
-DIST_DIR="$MACOS_DIR/dist"
+DIST_DIR="${SOTTO_DIST_DIR:-$MACOS_DIR/dist}"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
@@ -56,10 +55,7 @@ test -x "$LLAMA_SRC" || { echo "Missing $LLAMA_SRC. Run bash scripts/fetch_llama
 echo "==> [1/5] Building Sotto Swift executable (Release, arm64)..."
 cd "$MACOS_DIR"
 MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" swift build -c release --arch arm64
-BIN_PATH="$MACOS_DIR/.build/arm64-apple-macosx/release/Sotto"
-if [[ ! -x "$BIN_PATH" ]]; then
-  BIN_PATH="$(swift build -c release --arch arm64 --show-bin-path)/Sotto"
-fi
+BIN_PATH="$(MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" swift build -c release --arch arm64 --show-bin-path)/Sotto"
 test -x "$BIN_PATH" || { echo "Built binary not found at $BIN_PATH" >&2; exit 1; }
 
 echo "==> [2/5] Assembling Python-free native Sotto.app..."
@@ -74,44 +70,15 @@ echo "==> [3/5] Embedding native qwen3_asr_server (MLX) & llama-server (Metal)..
 cp -f "$ASR_SRC" "$APP_RUNTIME/qwen3_asr_server"
 chmod +x "$APP_RUNTIME/qwen3_asr_server"
 
-# Ensure MLX runtime libraries match DEPLOYMENT_TARGET (macOS 14.0+).
-# Building on macOS 26/27 installs a host-specific MLX wheel (minos 26/27); when bundling a DMG,
-# automatically fetch the macosx_14_0_arm64 wheel and extract ONLY its native C++/Metal libs.
-LOCAL_MLX_MINOS="$(macho_minos "$RUNTIME_SRC/libmlx.dylib" || true)"
-if [[ -n "$LOCAL_MLX_MINOS" ]] && version_le "$LOCAL_MLX_MINOS" "$DEPLOYMENT_TARGET"; then
-  for lib in libmlx.dylib mlx.metallib libjaccl.dylib; do
-    if [[ -e "$RUNTIME_SRC/$lib" ]]; then
-      cp -fL "$RUNTIME_SRC/$lib" "$APP_RUNTIME/$lib"
-    fi
-  done
-else
-  echo "    Local libmlx.dylib has minos=${LOCAL_MLX_MINOS:-unknown} (> ${DEPLOYMENT_TARGET}); fetching mlx-metal==${MLX_VERSION} macosx_14_0_arm64 native libs..."
-  MLX_WHL_DIR="$STAGE_DIR/mlx_whl"
-  mkdir -p "$MLX_WHL_DIR"
-  read -r MLX_URL MLX_SHA256 < <(
-    curl -fsSL "https://pypi.org/pypi/mlx-metal/${MLX_VERSION}/json" | /usr/bin/python3 -c 'import sys, json
-data = json.load(sys.stdin)
-for u in data.get("urls", []):
-    fn = u.get("filename", "")
-    if fn.endswith("macosx_14_0_arm64.whl"):
-        print(u["url"], u["digests"]["sha256"])
-        sys.exit(0)
-sys.exit(1)
-'
-  )
-  curl -fsSL "$MLX_URL" -o "$MLX_WHL_DIR/mlx_metal.whl"
-  ACTUAL_MLX_SHA="$(shasum -a 256 "$MLX_WHL_DIR/mlx_metal.whl" | awk '{print $1}')"
-  if [[ "$ACTUAL_MLX_SHA" != "$MLX_SHA256" ]]; then
-    echo "Error: mlx-metal wheel SHA256 mismatch!" >&2
-    exit 1
-  fi
-  unzip -q -o "$MLX_WHL_DIR/mlx_metal.whl" "mlx/lib/libmlx.dylib" "mlx/lib/mlx.metallib" "mlx/lib/libjaccl.dylib" -d "$MLX_WHL_DIR"
-  for lib in libmlx.dylib mlx.metallib libjaccl.dylib; do
-    if [[ -e "$MLX_WHL_DIR/mlx/lib/$lib" ]]; then
-      cp -fL "$MLX_WHL_DIR/mlx/lib/$lib" "$APP_RUNTIME/$lib"
-    fi
-  done
+# Keep SDK files outside the volume. Only package the three native dependencies.
+mlx_lib="$RUNTIME_SRC"
+local_version="$(macho_minos "$RUNTIME_SRC/libmlx.dylib" || true)"
+if [[ -z "$local_version" ]] || ! version_le "$local_version" "$DEPLOYMENT_TARGET"; then
+  mlx_lib="$(bash "$PROJECT_ROOT/scripts/fetch_mlx.sh")/lib"
 fi
+for lib in libmlx.dylib mlx.metallib libjaccl.dylib; do
+  cp -fL "$mlx_lib/$lib" "$APP_RUNTIME/$lib"
+done
 
 cp -f "$LLAMA_SRC" "$APP_RUNTIME/llama-server"
 chmod +x "$APP_RUNTIME/llama-server"

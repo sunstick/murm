@@ -1,6 +1,6 @@
 import Foundation
 
-/// Runtime configuration stored in `~/.sotto/config.json`, compatible with existing Python configs.
+/// Runtime configuration stored in `~/.sotto/config.json`, preserving legacy keys.
 struct SottoConfig: Sendable {
     var asrModelRepo: String = "mlx-community/Qwen3-ASR-1.7B-4bit"
     var asrCacheLimitMB: Int = 256

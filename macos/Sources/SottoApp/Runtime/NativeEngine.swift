@@ -14,7 +14,7 @@ enum RuntimeStatusSource: Sendable {
     case llm
 }
 
-/// Self-contained in-process native runtime orchestrator that replaces the Python `sottod` daemon.
+/// Self-contained in-process native runtime orchestrator.
 /// Manages `qwen3_asr_server` (Stage-1 MLX C++), `llama-server` / remote OpenAI API (Stage-2),
 /// native SQLite persistence (`~/.sotto/sotto.db`), and idle auto-unload.
 final class NativeEngine: @unchecked Sendable {

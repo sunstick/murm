@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// Minimal-edit dictation prompts, style presets, command mode, ASR hotword filtering,
-/// deterministic cleanup, and snippet expansion (native Swift port of `sotto/prompts.py`).
+/// deterministic cleanup, and snippet expansion.
 enum Prompts {
     struct ChatMessage: Encodable, Sendable {
         let role: String

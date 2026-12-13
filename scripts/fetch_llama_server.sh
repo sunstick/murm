@@ -31,17 +31,8 @@ EXPECTED_SHA256="${SOTTO_LLAMA_SHA256:-}"
 if [[ -z "$EXPECTED_SHA256" && "$LLAMA_TAG" == "$DEFAULT_LLAMA_TAG" ]]; then
   EXPECTED_SHA256="$DEFAULT_LLAMA_SHA256"
 elif [[ -z "$EXPECTED_SHA256" ]]; then
-  EXPECTED_SHA256="$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${LLAMA_TAG}" 2>/dev/null \
-    | /usr/bin/python3 -c 'import sys, json
-name = sys.argv[1]
-data = json.load(sys.stdin)
-for a in data.get("assets", []):
-    if a.get("name") == name:
-        d = a.get("digest", "")
-        if d.startswith("sha256:"):
-            print(d.split(":", 1)[1])
-            break
-' "$ASSET_NAME" 2>/dev/null || true)"
+  echo "Set SOTTO_LLAMA_SHA256 for custom llama.cpp tags." >&2
+  exit 2
 fi
 
 TMP_DIR="$(mktemp -d)"
@@ -51,17 +42,11 @@ echo "==> Downloading llama.cpp ${LLAMA_TAG} (macos-arm64)..."
 curl -fSL "$URL" -o "$TMP_DIR/llama.tar.gz"
 
 ACTUAL_SHA256="$(shasum -a 256 "$TMP_DIR/llama.tar.gz" | awk '{print $1}')"
-if [[ -n "$EXPECTED_SHA256" ]]; then
-  if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
-    echo "Error: SHA256 mismatch for ${ASSET_NAME}!" >&2
-    echo "  expected: $EXPECTED_SHA256" >&2
-    echo "  actual:   $ACTUAL_SHA256" >&2
-    exit 1
-  fi
-  echo "==> Verified SHA256: $ACTUAL_SHA256"
-else
-  echo "Warning: No SHA256 digest available for ${LLAMA_TAG}; downloaded digest is $ACTUAL_SHA256" >&2
+if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+  echo "Error: SHA256 mismatch for ${ASSET_NAME}!" >&2
+  exit 1
 fi
+echo "==> Verified SHA256: $ACTUAL_SHA256"
 
 tar -xzf "$TMP_DIR/llama.tar.gz" -C "$TMP_DIR"
 

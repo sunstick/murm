@@ -229,7 +229,7 @@ final class UpdateManager: ObservableObject {
                 Self.resignWithLocalDevIdentity(appURL: stagedApp)
             }
 
-            // 4. Gracefully shut down sottod so the new version starts its updated runtime
+            // 4. Stop native workers so the new version starts its updated runtime
             state = .installing(release: release, stage: "Restarting Sotto…")
             await beforeRestart()
 
@@ -374,7 +374,7 @@ final class UpdateManager: ObservableObject {
         }
 
         let stagedApp = stageDir.appendingPathComponent("Sotto.app", isDirectory: true)
-        // Use ditto to preserve symlinks, permissions, and bundled Python framework layout
+        // Use ditto to preserve symlinks, permissions, and bundled runtime libraries
         _ = try runProcess("/usr/bin/ditto", arguments: [sourceApp.path, stagedApp.path])
         // Clear quarantine flag so macOS doesn't block relaunch
         _ = try? runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedApp.path])
