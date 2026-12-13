@@ -2,7 +2,7 @@ import Foundation
 
 /// Runtime configuration stored in `~/.murm/config.json`, preserving legacy keys.
 struct MurmConfig: Sendable {
-    var asrModelRepo: String = "mlx-community/Qwen3-ASR-1.7B-4bit"
+    var asrModelRepo: String = "mlx-community/Qwen3-ASR-1.7B-6bit"
     var asrCacheLimitMB: Int = 256
     var asrDecodeIntervalMS: Int = 250
     var asrFirstDecodeMS: Int = 300
