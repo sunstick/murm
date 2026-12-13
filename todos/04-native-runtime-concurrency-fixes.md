@@ -1,8 +1,12 @@
 # Task 04: Fix Post-`v0.4.0` Native Runtime Concurrency Edge Cases
 
-- **Status**: `todo`
+- **Status**: `implemented · partial verification`
 - **Priority**: High
 - **Scope**: Three targeted concurrency/cancellation fixes identified during the post-`v0.4.0` verification code review.
+
+## Progress
+
+Implemented in `387a8a7`. The [loopback test](../tests/test_download_cancel.py) verifies both shared and last-waiter cancellation. Debug and release builds pass. Manual Esc and application lifecycle checks remain open.
 
 ## Goal
 
@@ -33,7 +37,7 @@ Eliminate three remaining cancellation and session-lifecycle race conditions in 
 
 ## Acceptance Criteria
 
-- [ ] `cd macos && swift build` (and `swift build -c release`) compiles with zero errors and zero Swift warnings.
-- [ ] Cancelling a download task mid-transfer aborts `URLSessionDownloadTask` immediately (within <200ms) instead of waiting for completion, while a second concurrent waiter keeps the download alive if only the first waiter cancels.
+- [x] `cd macos && swift build` (and `swift build -c release`) compiles with zero errors and zero Swift warnings.
+- [x] Cancelling a download task mid-transfer aborts `URLSessionDownloadTask` immediately (within <200ms) instead of waiting for completion, while a second concurrent waiter keeps the download alive if only the first waiter cancels.
 - [ ] Rapidly pressing `Esc` during finalizing and immediately starting a new dictation never leaves `isFinalizing` or `activeSession` corrupted.
 - [ ] No regressions in normal cold-start, warm dictation, `Unload`, or app quit flows.

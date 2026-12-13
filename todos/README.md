@@ -9,7 +9,7 @@ Each file in this directory is a self-contained, independent engineering task de
 | [01-auto-mistake-notebook.md](./01-auto-mistake-notebook.md) | Automated Mistake Notebook & Regression Eval | Medium | `todo` | `NativeEngine.swift`, `SottoStore.swift`, `SottoConfig.swift`, `bench/` |
 | [02-upgrade-asr-6bit-8bit.md](./02-upgrade-asr-6bit-8bit.md) | Upgrade Stage-1 ASR to 8-bit or 6-bit | Medium | `todo` | `SottoConfig.swift`, `MenuBarView.swift`, `bench/bench_asr.py` |
 | [03-upgrade-llm-qwen35.md](./03-upgrade-llm-qwen35.md) | Upgrade Stage-2 LLM to Qwen 3.5 | Medium | `todo` | `SottoConfig.swift`, `MenuBarView.swift`, `Prompts.swift`, `bench/bench_llm.py` |
-| [04-native-runtime-concurrency-fixes.md](./04-native-runtime-concurrency-fixes.md) | Fix Post-`v0.4.0` Native Runtime Concurrency Edge Cases | High | `todo` | `HFModelStore.swift`, `AppController.swift`, `NativeASRSupervisor.swift` |
+| [04-native-runtime-concurrency-fixes.md](./04-native-runtime-concurrency-fixes.md) | Fix Post-`v0.4.0` Native Runtime Concurrency Edge Cases | High | `implemented · partial verification` | `HFModelStore.swift`, `AppController.swift`, `NativeASRSupervisor.swift` |
 
 ## Parallel / Swarm Notes
 
