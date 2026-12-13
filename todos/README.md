@@ -6,13 +6,15 @@ Each file in this directory is a self-contained, independent engineering task de
 
 | Task | Title | Priority | Status | Primary Files |
 |---|---|---|---|---|
-| [01-auto-mistake-notebook.md](./01-auto-mistake-notebook.md) | Automated Mistake Notebook & Regression Eval | Medium | `todo` | `NativeEngine.swift`, `SottoStore.swift`, `SottoConfig.swift`, `bench/` |
-| [02-upgrade-asr-6bit-8bit.md](./02-upgrade-asr-6bit-8bit.md) | Upgrade Stage-1 ASR to 8-bit or 6-bit | Medium | `todo` | `SottoConfig.swift`, `MenuBarView.swift`, `bench/bench_asr.py` |
-| [03-upgrade-llm-qwen35.md](./03-upgrade-llm-qwen35.md) | Upgrade Stage-2 LLM to Qwen 3.5 | Medium | `todo` | `SottoConfig.swift`, `MenuBarView.swift`, `Prompts.swift`, `bench/bench_llm.py` |
+| [01-auto-mistake-notebook.md](./01-auto-mistake-notebook.md) | Automated Mistake Notebook & Regression Eval | Medium | `V1 shipped locally · synthetic replay tested` | `NativeEngine.swift`, `SottoStore.swift`, `SottoConfig.swift`, `bench/` |
+| [02-upgrade-asr-6bit-8bit.md](./02-upgrade-asr-6bit-8bit.md) | Upgrade Stage-1 ASR to 8-bit or 6-bit | Medium | `evaluated · keep 4bit` | `SottoConfig.swift`, `MenuBarView.swift`, `bash bench/run.sh asr` |
+| [03-upgrade-llm-qwen35.md](./03-upgrade-llm-qwen35.md) | Upgrade Stage-2 LLM to Qwen 3.5 | Medium | `evaluated · keep Qwen3` | `SottoConfig.swift`, `MenuBarView.swift`, `Prompts.swift`, `bash bench/run.sh llm` |
 | [04-native-runtime-concurrency-fixes.md](./04-native-runtime-concurrency-fixes.md) | Fix Post-`v0.4.0` Native Runtime Concurrency Edge Cases | High | `implemented · partial verification` | `HFModelStore.swift`, `AppController.swift`, `NativeASRSupervisor.swift` |
 
-## Parallel / Swarm Notes
+## Verification · 2026-12-12
 
-- **Zero-conflict pair**: `04-native-runtime-concurrency-fixes` touches only `HFModelStore.swift`, `AppController.swift`, and `NativeASRSupervisor.swift`, so it can run completely in parallel with `01`, `02`, and `03`.
-- **Shared config touchpoint**: `01`, `02`, and `03` may each edit `SottoConfig.swift` (and `02`/`03` may touch `MenuBarView.swift` model-name trimming). If running in parallel with isolated worktrees/branches, keep config edits minimal and merge cleanly.
-- **Suggested order for model upgrades**: `02` and `03` can benchmark independently right away using `bench/`, and can be re-validated against real-world clips once `01` starts collecting data.
+[Native results](../bench/results/native-2026-12-12.md) · [Reproduction and notebook instructions](../bench/README.md)
+
+- Both Swift configurations build with no Swift diagnostics. The default linker reports two missing Command Line Tools search paths.
+- The notebook ran through all three modes on synthetic audio with real native inference and a fixture review. Independent audio judgment remains unverified.
+- The shared download test passed. Interactive Esc, unload and quit flows still need a manual smoke test.

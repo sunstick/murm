@@ -10,3 +10,4 @@ swiftc tests/notebook.swift "$src"/{Models,Runtime/Prompts,Runtime/SottoConfig,R
 "$work/store"
 swiftc tests/runtime_checks.swift bench/Shared.swift "$src"/{Models,Runtime/*}.swift -o "$work/checks"
 "$work/checks"
+bash tests/refine.sh

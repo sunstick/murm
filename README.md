@@ -115,7 +115,7 @@ For direct edits to `~/.sotto/config.json`, relaunch the app after saving. Units
 
 Setting the age, audio budget or file count to zero clears tracked rolling recordings at launch. To pause capture without clearing them, use `save_recent_audio`.
 
-The optional [Refine workflow](bench/README.md) runs separately. Archived cases have separate retention.
+The optional [`$sotto-refine` workflow](bench/README.md) runs separately. Archived cases have separate retention.
 
 ## FAQ & Uninstall
 

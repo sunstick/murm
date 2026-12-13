@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")/.."
 export SOTTO_ASR_BINARY="$PWD/.runtime/bin/qwen3_asr_server"
 export SOTTO_LLAMA_BINARY="$PWD/.runtime/bin/llama-server"
