@@ -522,3 +522,16 @@ actor NativeLLMService {
         return Int(UInt16(bigEndian: boundAddr.sin_port))
     }
 }
+
+#if SOTTO_BENCH
+extension NativeLLMService {
+    // Inspect the actual reply before the app's fallback can mask empty output.
+    func benchmark(_ messages: [Prompts.ChatMessage], limit: Int) async throws -> (String, LLMCleanupResult) {
+        let r = try await sendChatCompletion(messages: messages, maxTokens: limit)
+        return (r.content, LLMCleanupResult(
+            cleanText: Prompts.deterministicCleanup(r.content), totalMS: r.totalMS,
+            ttftMS: r.ttftMS, tps: r.tps, cachedPrefixTokens: r.cachedPrefixTokens,
+            prefixCacheHit: r.prefixCacheHit))
+    }
+}
+#endif

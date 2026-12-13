@@ -1,8 +1,12 @@
 # Task 03: Upgrade Stage-2 LLM to Qwen 3.5
 
-- **Status**: `todo`
+- **Status**: `evaluated · keep Qwen3`
 - **Priority**: Medium
 - **Scope**: Benchmark `Qwen3.5` GGUF models under the bundled native `llama-server` against the current `Qwen3-4B-Instruct-2507-Q4_K_M` default, adapt prompts/flags if needed, and switch the default if quality and latency are validated.
+
+## Progress
+
+See the [native benchmark](../bench/results/native-2026-12-12.md). All three models ran on build 13171. Promotion requires a clear overall win.
 
 ## Goal
 
@@ -20,14 +24,14 @@ Evaluate and upgrade Sotto's default Stage-2 local cleanup/rewrite LLM from `uns
 
 ## Implementation Checklist
 
-- [ ] Confirm `.runtime/bin/llama-server` (`b13171`, or bump `SOTTO_LLAMA_TAG` + SHA-256 in `scripts/fetch_llama_server.sh` if needed) natively loads and runs `Qwen3.5-4B` GGUF without output corruption.
-- [ ] Add or extend a `llama-server`-compatible benchmark script (based on `bench/bench_llm.py`) using Sotto's exact `Prompts.swift` messages (Clean mode across `default`/`chat`/`email`/`code` styles, bilingual ZH/EN code-switching, self-corrections, personal dictionary terms, and Command Mode rewrites).
-- [ ] Run A/B benchmarks comparing:
+- [x] Confirm `.runtime/bin/llama-server` (`b13171`, or bump `SOTTO_LLAMA_TAG` + SHA-256 in `scripts/fetch_llama_server.sh` if needed) natively loads and runs `Qwen3.5-4B` GGUF without output corruption.
+- [x] Add or extend a `llama-server`-compatible benchmark script (based on `bash bench/run.sh llm`) using Sotto's exact `Prompts.swift` messages (Clean mode across `default`/`chat`/`email`/`code` styles, bilingual ZH/EN code-switching, self-corrections, personal dictionary terms, and Command Mode rewrites).
+- [x] Run A/B benchmarks comparing:
   - `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (baseline)
   - `Qwen3.5-4B` (`Q4_K_M` / `imatrix` quant, e.g. from `unsloth`)
   - `Qwen3.5-2B` (`Q4_K_M`, speed/memory comparison)
   - Optional: `Gemma 4 E4B` (English/mixed comparison)
-- [ ] Record metrics in `bench/results/`:
+- [x] Record metrics in `bench/results/`:
   - Output quality on all test cases (filler removal, self-correction, no-translation, glossary adherence, Command Mode)
   - Cold TTFT, warm cached TTFT (`prompt_ms`), `cache_n` hit rate, decode TPS, and E2E latency
   - Resident RAM / unified memory footprint (`footprint_mb`)
@@ -39,5 +43,5 @@ Evaluate and upgrade Sotto's default Stage-2 local cleanup/rewrite LLM from `uns
 ## Acceptance Criteria
 
 - [ ] Benchmark report saved in `bench/results/` proving `Qwen3.5` matches or beats `Qwen3-4B-Instruct-2507` on ZH/EN cleanup quality, with verified prefix caching (`cache_n > 64`) and acceptable TTFT/memory on a 16 GB Mac.
-- [ ] Zero regressions on no-translation, non-empty utterance retention, and `<think>` stripping.
+- [x] Zero regressions on no-translation, non-empty utterance retention, and `<think>` stripping.
 - [ ] `cd macos && swift build` passes with zero errors or warnings.

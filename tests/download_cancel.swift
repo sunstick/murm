@@ -3,6 +3,15 @@ import Foundation
 @main
 enum DownloadTest {
     static func main() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let port = startSlowServer(in: root)
+        setenv("SOTTO_HOME", root.path, 1)
+        setenv("HF_HUB_CACHE", root.path, 1)
+        setenv("HF_ENDPOINT", "http://127.0.0.1:" + String(port), 1)
+        unsetenv("HF_TOKEN")
+        unsetenv("HUGGING_FACE_HUB_TOKEN")
         let store = HFModelStore()
         func fetch(_ file: String) -> Task<URL, Error> {
             Task { try await store.resolveGGUFFile(repo: "test/slow", filename: file) }

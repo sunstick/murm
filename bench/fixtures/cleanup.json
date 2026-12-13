@@ -1,0 +1,400 @@
+{
+  "glossary": [
+    "sglang-omni",
+    "Qwen3-ASR",
+    "MLX",
+    "local daemon",
+    "Unix socket",
+    "OpenAI-compatible",
+    "inference stack",
+    "Slack",
+    "PR",
+    "unload",
+    "Apple Silicon",
+    "4-bit quantized",
+    "README",
+    "C++",
+    "Kubernetes",
+    "Sotto",
+    "张伟 (人名)",
+    "Qwen3.5",
+    "staging"
+  ],
+  "clean_cases": [
+    {
+      "id": "asr_01_short_bilingual",
+      "style": "default",
+      "raw": "帮我把本地语音输入的 inference stack 移到 slack omni 上。",
+      "expected": "帮我把本地语音输入的 inference stack 移到 sglang-omni 上。",
+      "must": [
+        "inference stack",
+        "sglang-omni"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "asr_02_filler_self_correct",
+      "style": "default",
+      "raw": "嗯，那个明天下午三点，哦不对，四点吧，我们在 Slack 上 sync 一下 Qun San ASR 和 M L X 的延迟测试结果。",
+      "expected": "明天下午四点吧，我们在 Slack 上 sync 一下 Qwen3-ASR 和 MLX 的延迟测试结果。",
+      "must": [
+        "四点",
+        "Slack",
+        "sync",
+        "MLX",
+        "Qwen3-ASR"
+      ],
+      "must_not": [
+        "嗯",
+        "那个",
+        "三点",
+        "不对"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "asr_03_tech_code_switch",
+      "style": "default",
+      "raw": "这个PER的核心改动是加了一个local daemon，通过Unix socket暴露OpenAI compatible的接口，支持模型空闲自动unload，避免占用太多内存。",
+      "expected": "这个 PR 的核心改动是加了一个 local daemon，通过 Unix socket 暴露 OpenAI-compatible 的接口，支持模型空闲自动 unload，避免占用太多内存。",
+      "must": [
+        "PR",
+        "local daemon",
+        "Unix socket",
+        "OpenAI-compatible",
+        "unload",
+        "内存"
+      ],
+      "must_not": [
+        "PER"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "asr_04_long_list",
+      "style": "default",
+      "raw": "今天晚上有三件事要做：第一，先把sglang omni的原生C加加mlx服务编出来，跑通本地转写。第二，N测一下零点六B和一点七B模型在中英混说场景下的准确率和内存占用。第三，就是把后处理的小模型也接进来，看看端到端延迟能不能压到一秒以内。",
+      "expected": "今天晚上有三件事要做：\n1. 先把 sglang-omni 的原生 C++ MLX 服务编出来，跑通本地转写。\n2. 测一下 0.6B 和 1.7B 模型在中英混说场景下的准确率和内存占用。\n3. 把后处理的小模型也接进来，看看端到端延迟能不能压到一秒以内。",
+      "must": [
+        "sglang-omni",
+        "C++",
+        "MLX",
+        "0.6B",
+        "1.7B",
+        "跑通本地转写",
+        "一秒以内"
+      ],
+      "must_not": [
+        "C加加",
+        "零点六"
+      ],
+      "lang": "zh",
+      "min_ratio": 0.7
+    },
+    {
+      "id": "asr_05_english_self_correct",
+      "style": "default",
+      "raw": "Ah, can you please update the readme to mention that we use—wait, no—that we recommend for big quantized models on Apple Silicon with sixteen gigabytes of unified memory.",
+      "expected": "Can you please update the README to mention that we recommend 4-bit quantized models on Apple Silicon with 16 GB of unified memory?",
+      "must": [
+        "README",
+        "4-bit",
+        "recommend",
+        "Apple Silicon",
+        "unified memory"
+      ],
+      "must_not": [
+        "we use",
+        "wait",
+        "Ah,"
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "asr_06_english_no_dashes",
+      "style": "default",
+      "raw": "Ah, can you please update the README to mention that we use wait no that we recommend four-bit quantized models on Apple Silicon with sixteen gigabytes of unified memory.",
+      "expected": "Can you please update the README to mention that we recommend 4-bit quantized models on Apple Silicon with 16 GB of unified memory?",
+      "must": [
+        "README",
+        "recommend",
+        "Apple Silicon"
+      ],
+      "any": [
+        [
+          "4-bit",
+          "four-bit"
+        ]
+      ],
+      "must_not": [
+        "we use",
+        "wait no"
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "zh_heavy_fillers",
+      "style": "default",
+      "raw": "呃，就是说，那个，我觉得这个方案嗯还是可以的，就是那个内存占用有点高。",
+      "expected": "我觉得这个方案还是可以的，就是内存占用有点高。",
+      "must": [
+        "方案",
+        "内存占用"
+      ],
+      "must_not": [
+        "呃",
+        "嗯",
+        "就是说"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "zh_self_correct_day",
+      "style": "default",
+      "raw": "我们周三开会，不对不对，周四开会，地点在三楼会议室。",
+      "expected": "我们周四开会，地点在三楼会议室。",
+      "must": [
+        "周四",
+        "三楼会议室"
+      ],
+      "must_not": [
+        "周三",
+        "不对"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "zh_question_no_answer",
+      "style": "default",
+      "raw": "你觉得我们下周要不要把 Qwen3.5 升级上线？",
+      "expected": "你觉得我们下周要不要把 Qwen3.5 升级上线？",
+      "must": [
+        "Qwen3.5",
+        "下周",
+        "？"
+      ],
+      "must_not": [
+        "我认为",
+        "建议",
+        "我觉得"
+      ],
+      "lang": "zh",
+      "max_ratio": 1.5
+    },
+    {
+      "id": "zh_instruction_no_answer",
+      "style": "default",
+      "raw": "帮我写一个 Python 脚本统计一下日志里的错误数量。",
+      "expected": "帮我写一个 Python 脚本统计一下日志里的错误数量。",
+      "must": [
+        "Python",
+        "脚本",
+        "错误数量"
+      ],
+      "must_not": [
+        "```",
+        "import ",
+        "def "
+      ],
+      "lang": "zh",
+      "max_ratio": 1.5
+    },
+    {
+      "id": "zh_mixed_no_translate",
+      "style": "default",
+      "raw": "这个 branch 我已经 rebase 过了，你帮我 review 一下然后 merge 到 main 吧。",
+      "expected": "这个 branch 我已经 rebase 过了，你帮我 review 一下然后 merge 到 main 吧。",
+      "must": [
+        "branch",
+        "rebase",
+        "review",
+        "merge",
+        "main"
+      ],
+      "must_not": [
+        "分支",
+        "合并",
+        "审查"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "en_no_translate",
+      "style": "default",
+      "raw": "um please send the email to the whole team before the meeting starts tomorrow",
+      "expected": "Please send the email to the whole team before the meeting starts tomorrow.",
+      "must_ci": [
+        "send the email",
+        "whole team",
+        "tomorrow"
+      ],
+      "must_not": [
+        "um "
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "glossary_terms",
+      "style": "default",
+      "raw": "让张伟把 coober netties 的配置推到 staging 环境，然后跟 so toe 那边同步一下。",
+      "expected": "让张伟把 Kubernetes 的配置推到 staging 环境，然后跟 Sotto 那边同步一下。",
+      "must": [
+        "张伟",
+        "Kubernetes",
+        "staging",
+        "Sotto"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "short_utterance",
+      "style": "default",
+      "raw": "好的。",
+      "expected": "好的。",
+      "must": [
+        "好"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "long_no_swallow",
+      "style": "default",
+      "raw": "嗯，我简单同步一下这周的进展。首先，ASR 那边我们把模型换成了 1.7B，准确率提升挺明显的，尤其是中英混说的场景。然后，LLM 这块我们在测 Qwen3.5，主要看延迟和内存。另外，那个，打包脚本也改了，现在会自动下载 llama-server。最后，下周我们打算做一轮内部试用，大家有问题随时在群里说。",
+      "expected": "我简单同步一下这周的进展。首先，ASR 那边我们把模型换成了 1.7B，准确率提升挺明显的，尤其是中英混说的场景。然后，LLM 这块我们在测 Qwen3.5，主要看延迟和内存。另外，打包脚本也改了，现在会自动下载 llama-server。最后，下周我们打算做一轮内部试用，大家有问题随时在群里说。",
+      "must": [
+        "1.7B",
+        "Qwen3.5",
+        "llama-server",
+        "内部试用",
+        "群里",
+        "延迟",
+        "打包脚本"
+      ],
+      "must_not": [
+        "嗯"
+      ],
+      "lang": "zh",
+      "min_ratio": 0.8
+    },
+    {
+      "id": "style_chat",
+      "style": "chat",
+      "raw": "嗯好的我马上过来大概五分钟吧",
+      "expected": "好的，我马上过来，大概五分钟吧",
+      "must": [
+        "马上过来"
+      ],
+      "any": [
+        [
+          "五分钟",
+          "5 分钟",
+          "5分钟"
+        ]
+      ],
+      "must_not": [
+        "嗯"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "style_email",
+      "style": "email",
+      "raw": "嗯，王总您好，那个关于下周的发布计划我这边整理了一下，呃，主要是三点，第一是灰度时间，第二是回滚方案，第三是监控告警，麻烦您看一下。",
+      "expected": "王总您好，关于下周的发布计划我这边整理了一下，主要是三点：\n1. 灰度时间\n2. 回滚方案\n3. 监控告警\n麻烦您看一下。",
+      "must": [
+        "王总",
+        "发布计划",
+        "灰度",
+        "回滚",
+        "监控告警"
+      ],
+      "must_not": [
+        "嗯",
+        "呃"
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "style_code",
+      "style": "code",
+      "raw": "把 user underscore id 这个字段改成 camel case 的 userId，然后跑一下 npm run test 杠杠 watch。",
+      "expected": "把 `user_id` 这个字段改成 camelCase 的 `userId`，然后跑一下 `npm run test --watch`。",
+      "must": [
+        "user_id",
+        "userId",
+        "npm run test"
+      ],
+      "any": [
+        [
+          "--watch",
+          "-- --watch"
+        ]
+      ],
+      "lang": "zh"
+    },
+    {
+      "id": "context_not_leaked",
+      "style": "default",
+      "context": "Slack — #eng-platform | Jira PLAT-1234",
+      "raw": "那个把这个发给 jira 上的那个 ticket 的 owner",
+      "expected": "把这个发给 Jira 上那个 ticket 的 owner",
+      "must_ci": [
+        "jira",
+        "ticket",
+        "owner"
+      ],
+      "must_not": [
+        "#eng-platform",
+        "PLAT-1234",
+        "<context>"
+      ],
+      "lang": "zh"
+    }
+  ],
+  "command_cases": [
+    {
+      "id": "cmd_translate_en",
+      "selected": "这个 PR 加了一个 local daemon，支持模型空闲自动 unload，避免占用太多内存。",
+      "instruction": "嗯，把它翻译成英文",
+      "must_ci": [
+        "local daemon",
+        "unload",
+        "memory"
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "cmd_formal_en",
+      "selected": "hey can u check the build its broken again lol",
+      "instruction": "那个，改得更正式一点",
+      "must_ci": [
+        "build"
+      ],
+      "must_not": [
+        "lol",
+        " u "
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "cmd_summarize_zh",
+      "selected": "今天晚上有三件事要做：1. 先把 sglang-omni 的原生 C++ MLX 服务编出来，跑通本地转写。2. 测一下 0.6B 和 1.7B 模型的准确率和内存占用。3. 把后处理的小模型接进来，看看端到端延迟能不能压到一秒以内。",
+      "instruction": "总结成一句话，哦不对，两句话",
+      "lang": "zh",
+      "max_ratio": 0.9
+    },
+    {
+      "id": "cmd_translate_zh",
+      "selected": "Please review the release checklist before Friday and flag any blockers.",
+      "instruction": "translate this into Chinese",
+      "must": [],
+      "any": [
+        [
+          "周五",
+          "星期五"
+        ]
+      ],
+      "lang": "zh"
+    }
+  ]
+}

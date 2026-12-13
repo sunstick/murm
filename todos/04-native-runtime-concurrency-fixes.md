@@ -6,7 +6,7 @@
 
 ## Progress
 
-Implemented in `387a8a7`. The [loopback test](../tests/test_download_cancel.py) verifies both shared and last-waiter cancellation. Debug and release builds pass. Manual Esc and application lifecycle checks remain open.
+Implemented in `387a8a7`. The [loopback test](../tests/download_cancel.swift) verifies both shared and last-waiter cancellation. Debug and release builds pass. Manual Esc and application lifecycle checks remain open.
 
 ## Goal
 

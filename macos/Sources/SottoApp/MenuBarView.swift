@@ -443,6 +443,8 @@ struct MenuBarView: View {
             .replacingOccurrences(of: "-Instruct-4bit", with: "")
             .replacingOccurrences(of: "-Q4_K_M", with: "")
             .replacingOccurrences(of: "-4bit", with: "")
+            .replacingOccurrences(of: "-6bit", with: "")
+            .replacingOccurrences(of: "-8bit", with: "")
         return trimmed
     }
 

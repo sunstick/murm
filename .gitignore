@@ -1,12 +1,8 @@
 # Local environments & build artifacts
-.venv/
 .build/
 .runtime/
 macos/.build/
 macos/dist/
-__pycache__/
-*.py[cod]
-*.egg-info/
 dist/
 build/
 
@@ -15,7 +11,8 @@ bench/audio/*.wav
 bench/audio/*.aiff
 bench/audio/manifest.json
 bench/models/
-bench/results/
+bench/results/*
+!bench/results/native-2026-12-12.md
 
 # OS & editor files
 .DS_Store
@@ -23,3 +20,4 @@ bench/results/
 .vscode/
 *.swp
 memory-bank/
+bench/audio/quant/
