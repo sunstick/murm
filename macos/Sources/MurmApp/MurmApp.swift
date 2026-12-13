@@ -1,12 +1,12 @@
 import AppKit
 
 @main
-enum SottoEntry {
+enum MurmEntry {
     @MainActor
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let delegate = SottoAppDelegate()
+        let delegate = MurmAppDelegate()
         app.delegate = delegate
         withExtendedLifetime(delegate) {
             app.run()
@@ -15,7 +15,7 @@ enum SottoEntry {
 }
 
 @MainActor
-final class SottoAppDelegate: NSObject, NSApplicationDelegate {
+final class MurmAppDelegate: NSObject, NSApplicationDelegate {
     private var controller: AppController?
     private var menuBarController: MenuBarPanelController?
 
@@ -34,7 +34,7 @@ final class SottoAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // Re-opening Sotto from Spotlight/Applications opens the menu bar popover
+        // Re-opening Murm from Spotlight/Applications opens the menu bar popover
         // instead of spawning an empty window.
         menuBarController?.open()
         return false

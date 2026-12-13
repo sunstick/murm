@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Builds and codesigns the 100% native, Python-free Sotto.app bundle.
+# Builds and codesigns the 100% native, Python-free Murm.app bundle.
 #
 # Usage:
-#   bash macos/scripts/build_app.sh              # builds macos/dist/Sotto.app
-#   bash macos/scripts/build_app.sh --install    # also copies to /Applications/Sotto.app
+#   bash macos/scripts/build_app.sh              # builds macos/dist/Murm.app
+#   bash macos/scripts/build_app.sh --install    # also copies to /Applications/Murm.app
 #
 # Optional persistent TCC signing across rebuilds:
-#   SOTTO_SIGN_IDENTITY="Sotto Dev" bash macos/scripts/build_app.sh --install
-#   SOTTO_SIGN_IDENTITY="adhoc"     bash macos/scripts/build_app.sh --install
+#   MURM_SIGN_IDENTITY="Murm Dev" bash macos/scripts/build_app.sh --install
+#   MURM_SIGN_IDENTITY="adhoc"     bash macos/scripts/build_app.sh --install
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(cd "$MACOS_DIR/.." && pwd)"
 DIST_DIR="$MACOS_DIR/dist"
-APP_BUNDLE="$DIST_DIR/Sotto.app"
+APP_BUNDLE="$DIST_DIR/Murm.app"
 RUNTIME_SRC="$PROJECT_ROOT/.runtime/bin"
 INSTALL_TO_APPS=false
 
@@ -34,19 +34,19 @@ if [[ ! -x "$RUNTIME_SRC/llama-server" ]]; then
   exit 1
 fi
 
-echo "==> Building Sotto (Release, arm64)..."
+echo "==> Building Murm (Release, arm64)..."
 cd "$MACOS_DIR"
 swift build -c release --arch arm64
 
 # SwiftPM can leave older products in the legacy architecture-specific directory.
-BIN_PATH="$(swift build -c release --arch arm64 --show-bin-path)/Sotto"
+BIN_PATH="$(swift build -c release --arch arm64 --show-bin-path)/Murm"
 test -x "$BIN_PATH" || { echo "Built binary not found at $BIN_PATH" >&2; exit 1; }
 
 echo "==> Assembling Python-free $APP_BUNDLE ..."
 APP_RUNTIME="$APP_BUNDLE/Contents/Resources/runtime/bin"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_RUNTIME"
-cp -f "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/Sotto"
+cp -f "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/Murm"
 cp -f "$MACOS_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 if [[ -f "$MACOS_DIR/Resources/AppIcon.icns" ]]; then
   cp -f "$MACOS_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
@@ -80,12 +80,12 @@ for pattern in \
   done
 done
 
-SIGN_ID="${SOTTO_SIGN_IDENTITY:-}"
+SIGN_ID="${MURM_SIGN_IDENTITY:-}"
 if [[ "$SIGN_ID" == "adhoc" || "$SIGN_ID" == "-" ]]; then
   SIGN_ID=""
 elif [[ -z "$SIGN_ID" ]]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -En 's/.*"(Developer ID Application:[^"]*|Sotto Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
+    | sed -En 's/.*"(Developer ID Application:[^"]*|Murm Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
 fi
 
 USE_HARDENED_RUNTIME=false
@@ -109,7 +109,7 @@ while IFS= read -r -d '' bin; do
   fi
 done < <(find "$APP_BUNDLE/Contents/Resources" -type f \( -name "*.dylib" -o -perm -111 \) -print0)
 
-ENTITLEMENTS="$MACOS_DIR/Sotto.entitlements"
+ENTITLEMENTS="$MACOS_DIR/Murm.entitlements"
 if [[ -n "$SIGN_ID" ]]; then
   echo "==> Signing $APP_BUNDLE with identity: $SIGN_ID"
   APP_SIGN_ARGS=(--force --sign "$SIGN_ID")
@@ -121,15 +121,15 @@ if [[ -n "$SIGN_ID" ]]; then
   fi
   codesign "${APP_SIGN_ARGS[@]}" "$APP_BUNDLE"
 else
-  echo "==> Signing $APP_BUNDLE with ad-hoc signature (bundle ID: com.sunstick.sotto)"
-  codesign --force --sign - --identifier com.sunstick.sotto "$APP_BUNDLE"
+  echo "==> Signing $APP_BUNDLE with ad-hoc signature (bundle ID: com.sunstick.murm)"
+  codesign --force --sign - --identifier com.sunstick.murm "$APP_BUNDLE"
 fi
 
 codesign --verify --strict "$APP_BUNDLE"
 echo "==> Built & verified: $APP_BUNDLE"
 
 if [[ "$INSTALL_TO_APPS" == true ]]; then
-  INSTALL_DIR="${SOTTO_INSTALL_DIR:-}"
+  INSTALL_DIR="${MURM_INSTALL_DIR:-}"
   if [[ -z "$INSTALL_DIR" ]]; then
     if [[ -w /Applications ]]; then
       INSTALL_DIR="/Applications"
@@ -141,8 +141,8 @@ if [[ "$INSTALL_TO_APPS" == true ]]; then
   else
     mkdir -p "$INSTALL_DIR"
   fi
-  echo "==> Installing to $INSTALL_DIR/Sotto.app ..."
-  rm -rf "$INSTALL_DIR/Sotto.app"
-  cp -R "$APP_BUNDLE" "$INSTALL_DIR/Sotto.app"
-  echo "==> Installed: $INSTALL_DIR/Sotto.app"
+  echo "==> Installing to $INSTALL_DIR/Murm.app ..."
+  rm -rf "$INSTALL_DIR/Murm.app"
+  cp -R "$APP_BUNDLE" "$INSTALL_DIR/Murm.app"
+  echo "==> Installed: $INSTALL_DIR/Murm.app"
 fi

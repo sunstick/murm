@@ -14,7 +14,7 @@ Reduce phonetic and bilingual code-switching recognition errors (e.g., proper no
 
 ## Background & Context
 
-- Current default in `macos/Sources/SottoApp/Runtime/SottoConfig.swift`:
+- Current default in `macos/Sources/MurmApp/Runtime/MurmConfig.swift`:
   - `asrModelRepo = "mlx-community/Qwen3-ASR-1.7B-4bit"`
 - Comparable native MLX apps (e.g., VoxtMini on the same `sglang_omni_mlx` `qwen3_asr_server`) default to `Qwen3-ASR-1.7B-8bit` (with `6bit` as an option and `0.6B-4bit` for low-RAM machines).
 - Target baseline hardware: 16 GB Apple Silicon Mac running macOS + foreground apps + Stage-1 ASR + Stage-2 4B LLM (~2.5–3.5 GB).
@@ -32,8 +32,8 @@ Reduce phonetic and bilingual code-switching recognition errors (e.g., proper no
   - Cold startup time & unified memory footprint (`footprint_mb` / `rss_mb`)
   - English hotword guard behavior (`Prompts.buildASRHotwordPrompt` 1.7B rule)
 - [x] Evaluate the default and change it only for a clear win. Review these files.
-  - `macos/Sources/SottoApp/Runtime/SottoConfig.swift` (`asrModelRepo`)
-  - `macos/Sources/SottoApp/MenuBarView.swift` (`cleanModelName` suffix trimming for `-8bit` / `-6bit`)
+  - `macos/Sources/MurmApp/Runtime/MurmConfig.swift` (`asrModelRepo`)
+  - `macos/Sources/MurmApp/MenuBarView.swift` (`cleanModelName` suffix trimming for `-8bit` / `-6bit`)
 
 ## Acceptance Criteria
 

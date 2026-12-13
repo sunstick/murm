@@ -20,7 +20,7 @@ bash bench/run.sh llm --with-asr --gguf /absolute/path/to/candidate.gguf
 
 ## On-demand Refine
 
-Ask Codex to use [`$sotto-refine`](../.agents/skills/sotto-refine/SKILL.md). Start with aggregate counts. The Swift tool runs locally. It does not call an audio teacher or remote judge. Sharing output or audio with a reviewer needs separate authorization. Without an independent listen, recognition stays unverified.
+Ask Codex to use [`$murm-refine`](../.agents/skills/murm-refine/SKILL.md). Start with aggregate counts. The Swift tool runs locally. It does not call an audio teacher or remote judge. Sharing output or audio with a reviewer needs separate authorization. Without an independent listen, recognition stays unverified.
 
 ```sh
 bash bench/run.sh refine preview 30
@@ -45,8 +45,8 @@ Days default to 30. `list` reveals paths and metadata without transcripts. Liste
 }
 ```
 
-Use a reason string for each confirmed error and null otherwise. Use `control: true` only for explicitly approved correct controls. Recognition errors and controls need a WAV and an independent transcript. A confirmed cleanup error can be archived without audio. Archive copies the history snapshot including dictionary and context to `~/.sotto/mistakes.jsonl` and verifies a SHA-256 named WAV under `~/.sotto/mistakes/audio/` when available. Repeated reviews update the same source ID and timestamp, retaining earlier judgments. These files persist separately from rolling audio. Keep them private.
+Use a reason string for each confirmed error and null otherwise. Use `control: true` only for explicitly approved correct controls. Recognition errors and controls need a WAV and an independent transcript. A confirmed cleanup error can be archived without audio. Archive copies the history snapshot including dictionary and context to `~/.murm/mistakes.jsonl` and verifies a SHA-256 named WAV under `~/.murm/mistakes/audio/` when available. Repeated reviews update the same source ID and timestamp, retaining earlier judgments. These files persist separately from rolling audio. Keep them private.
 
 Replay prints sensitive text. Repeat `--id` to select cases. Without IDs replay covers the entire archive. `--limit N` takes the first N selected records. ASR replay checks the WAV hash and compares both outputs with the review transcript. LLM replay fixes the original raw input. E2E runs file recognition then cleanup. Both compare against the original pre-snippet output for Clean mode. Commands lack the original selection and are skipped for cleanup. Replay uses current prompts, reconstructs hotwords from the saved glossary, and excludes live streaming, clause overlap, snippet expansion and paste. Check semantic changes separately. A term hit alone cannot establish correctness.
 
-`bash tests/refine.sh --models` runs all three modes against an isolated synthetic archive with the default models. Use `SOTTO_HOME` to isolate history and archives for other experiments.
+`bash tests/refine.sh --models` runs all three modes against an isolated synthetic archive with the default models. Use `MURM_HOME` to isolate history and archives for other experiments.

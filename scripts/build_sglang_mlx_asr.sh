@@ -3,8 +3,8 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUTPUT="${SOTTO_RUNTIME_DIR:-$PROJECT_ROOT/.runtime}"
-WORK="${SOTTO_BUILD_DIR:-$PROJECT_ROOT/.build}"
+OUTPUT="${MURM_RUNTIME_DIR:-$PROJECT_ROOT/.runtime}"
+WORK="${MURM_BUILD_DIR:-$PROJECT_ROOT/.build}"
 
 SGLANG_OMNI_DIR="${SGLANG_OMNI_DIR:-$(dirname "$PROJECT_ROOT")/sglang-omni}"
 NATIVE_DIR="$SGLANG_OMNI_DIR/sglang_omni_mlx/native"
@@ -37,7 +37,7 @@ cmake -S "$NATIVE_DIR" -B "$WORK/cmake" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_ARCHITECTURES=arm64
 
 echo "==> Building qwen3_asr_server ..."
-cmake --build "$WORK/cmake" --target qwen3_asr_server --parallel "${SOTTO_BUILD_JOBS:-4}"
+cmake --build "$WORK/cmake" --target qwen3_asr_server --parallel "${MURM_BUILD_JOBS:-4}"
 cp -f "$WORK/cmake/qwen3_asr_server" "$OUTPUT/bin/qwen3_asr_server"
 install_name_tool -add_rpath "@loader_path" "$OUTPUT/bin/qwen3_asr_server"
 codesign --force --sign - "$OUTPUT/bin/qwen3_asr_server"

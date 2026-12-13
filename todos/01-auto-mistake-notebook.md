@@ -2,7 +2,7 @@
 
 **V1 capture implemented. Native replay tested with synthetic data. Independent audio review on personal recordings remains unverified.**
 
-[Design](../docs/mistake-notebook-design.md) · [Commands and tests](../bench/README.md) · [Codex review instructions](../.agents/skills/sotto-refine/SKILL.md)
+[Design](../docs/mistake-notebook-design.md) · [Commands and tests](../bench/README.md) · [Codex review instructions](../.agents/skills/murm-refine/SKILL.md)
 
 - [x] Record submitted WAVs, raw text, pre-snippet and final text, context, glossary, timings, versions and stage failures. Exclude cancellations.
 - [x] Offer opt-out, rolling limits, low-space protection and rolling WAV deletion in the menu bar. Defaults are 180 days, 2 GB of recordings and 2 GB of free disk reserve.

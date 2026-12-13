@@ -133,7 +133,7 @@ enum Prompts {
     ) -> [ChatMessage] {
         let glossary = terms.isEmpty ? "无" : terms.joined(separator: ", ")
         let systemContent = """
-        你是本地语音输入法（Sotto）的选中文本改写引擎（Command Mode）。
+        你是本地语音输入法（Murm）的选中文本改写引擎（Command Mode）。
         用户选中了一段原始文本 <selected>，并口述了一条编辑/改写/翻译/总结指令 <instruction>。
 
         必须严格遵守：

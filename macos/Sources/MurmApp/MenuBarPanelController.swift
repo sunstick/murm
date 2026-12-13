@@ -127,7 +127,7 @@ final class MenuBarPanelController: NSObject {
         guard let button = statusItem.button else { return }
         let symbolName = controller.menuBarIcon
         let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Sotto")?
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Murm")?
             .withSymbolConfiguration(config)
         img?.isTemplate = true
         button.image = img

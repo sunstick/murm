@@ -54,7 +54,7 @@ struct MenuBarView: View {
                 Image(systemName: "waveform")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.cyan)
-                Text("Sotto")
+                Text("Murm")
                     .font(.system(size: 15, weight: .bold))
                 Text("v\(updater.currentVersion)")
                     .font(.system(size: 10.5, design: .monospaced))

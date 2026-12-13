@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetches prebuilt Apple Silicon llama-server + its required @rpath dylibs from ggml-org/llama.cpp
-# into .runtime/bin/ so Sotto.app can run Stage-2 LLM natively without Python.
+# into .runtime/bin/ so Murm.app can run Stage-2 LLM natively without Python.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -10,7 +10,7 @@ RUNTIME_BIN="$PROJECT_ROOT/.runtime/bin"
 DEFAULT_LLAMA_TAG="b13171"
 DEFAULT_LLAMA_SHA256="2aabc6be47f7287c30c734c6af2118a765b8e1db17bde84af3a34c134561d84b"
 
-LLAMA_TAG="${SOTTO_LLAMA_TAG:-$DEFAULT_LLAMA_TAG}"
+LLAMA_TAG="${MURM_LLAMA_TAG:-$DEFAULT_LLAMA_TAG}"
 ASSET_NAME="llama-${LLAMA_TAG}-bin-macos-arm64.tar.gz"
 URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/${ASSET_NAME}"
 TAG_STAMP="$RUNTIME_BIN/.llama-server.tag"
@@ -27,11 +27,11 @@ if [[ -x "$RUNTIME_BIN/llama-server" && "$CURRENT_TAG" == "$LLAMA_TAG" && "${1:-
   exit 0
 fi
 
-EXPECTED_SHA256="${SOTTO_LLAMA_SHA256:-}"
+EXPECTED_SHA256="${MURM_LLAMA_SHA256:-}"
 if [[ -z "$EXPECTED_SHA256" && "$LLAMA_TAG" == "$DEFAULT_LLAMA_TAG" ]]; then
   EXPECTED_SHA256="$DEFAULT_LLAMA_SHA256"
 elif [[ -z "$EXPECTED_SHA256" ]]; then
-  echo "Set SOTTO_LLAMA_SHA256 for custom llama.cpp tags." >&2
+  echo "Set MURM_LLAMA_SHA256 for custom llama.cpp tags." >&2
   exit 2
 fi
 

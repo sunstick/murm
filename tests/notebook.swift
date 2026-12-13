@@ -1,14 +1,14 @@
 import Foundation
 import SQLite3
 
-// Compile with Models.swift, Prompts.swift, SottoStore.swift and SottoConfig.swift.
+// Compile with Models.swift, Prompts.swift, MurmStore.swift and MurmConfig.swift.
 @main
 enum NotebookTest {
     static func main() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("sotto.db")
+        let url = dir.appendingPathComponent("murm.db")
         var db: OpaquePointer?
         precondition(sqlite3_open(url.path, &db) == SQLITE_OK)
         defer { sqlite3_close(db) }
@@ -27,11 +27,11 @@ enum NotebookTest {
             mode TEXT, duration_s REAL, raw_text TEXT, clean_text TEXT, timings_json TEXT, asr_model TEXT, llm_model TEXT);
         INSERT INTO history VALUES(1,0,'stream','clean',2,'old','old','{}','asr',NULL);
         CREATE TABLE dictionary(term TEXT PRIMARY KEY, note TEXT, created_at REAL);
-        INSERT INTO dictionary VALUES('Sotto','',1);
+        INSERT INTO dictionary VALUES('Murm','',1);
         CREATE TABLE snippets(trigger TEXT PRIMARY KEY, expansion TEXT, created_at REAL);
         INSERT INTO snippets VALUES('test','example',1);
         """)
-        let store = SottoStore(dbURL: url, freeBytes: { _ in 3_000_000_000 })
+        let store = MurmStore(dbURL: url, freeBytes: { _ in 3_000_000_000 })
         precondition(store.countTerms() == 1 && store.countSnippets() == 1)
         precondition(count("style='default' AND raw_text='old'") == 1)
         let cfgURL = dir.appendingPathComponent("config.json")
@@ -44,7 +44,7 @@ enum NotebookTest {
         func add(_ raw: String, failure: String? = nil) -> Int {
             let id = store.recordHistory(source: "stream", mode: "clean", durationS: 1, rawText: raw,
                                 cleanText: raw, timings: [:], asrModel: "test", llmModel: "test",
-                                context: "App", style: "code", dictionary: ["Sotto"], wav: data,
+                                context: "App", style: "code", dictionary: ["Murm"], wav: data,
                                 preSnippetText: failure == nil ? "before" : nil, failureStage: failure)
             store.flushRecordings()
             return id
@@ -54,17 +54,17 @@ enum NotebookTest {
             return (FileManager.default.enumerator(atPath: root.path)?.allObjects as? [String] ?? [])
                 .filter { $0.hasSuffix(".wav") }
         }
-        precondition(add("打开 Sotto") == 2 && files().count == 1)
-        precondition(add("打开 Sotto。") == 3 && files().count == 1 && files()[0].hasSuffix("/3.wav"))
+        precondition(add("打开 Murm") == 2 && files().count == 1)
+        precondition(add("打开 Murm。") == 3 && files().count == 1 && files()[0].hasSuffix("/3.wav"))
         precondition(count("id=2 AND suspected_retry=1 AND audio_path IS NULL") == 1)
-        precondition(count("context='App' AND dictionary_json='[\"Sotto\"]' AND style='code'") == 2)
+        precondition(count("context='App' AND dictionary_json='[\"Murm\"]' AND style='code'") == 2)
         precondition(count("app_version IS NOT NULL AND prompt_version IN (SELECT version FROM prompt_versions) AND pre_snippet_text='before'") == 2)
         exec("UPDATE history SET created_at=0 WHERE id=3")
         policy.enabled = false
         try await store.updateRecordingPolicy(policy)
         precondition(add("different") == 4 && files().isEmpty)
         precondition(count("audio_path IS NOT NULL") == 0)
-        precondition(SottoStore(dbURL: url).recentHistory().count == 4)
+        precondition(MurmStore(dbURL: url).recentHistory().count == 4)
         precondition(count("audio_status='Recording disabled'") == 1)
         policy.enabled = true
         policy.maxFiles = nil

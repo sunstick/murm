@@ -1,0 +1,4 @@
+interface:
+  display_name: "Murm Refine"
+  short_description: "Review dictation errors and compare local models"
+  default_prompt: "Use $murm-refine to preview the last 30 days of Murm dictations and plan a scoped review."

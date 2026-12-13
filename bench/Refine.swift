@@ -4,7 +4,7 @@ import CryptoKit
 
 enum Refine {
     typealias Row = [String: Any]
-    static let home = SottoConfig.sottoHome.resolvingSymlinksInPath()
+    static let home = MurmConfig.murmHome.resolvingSymlinksInPath()
     static let index = home.appendingPathComponent("mistakes.jsonl")
     static let audio = home.appendingPathComponent("mistakes/audio")
     static let fm = FileManager.default
@@ -21,8 +21,8 @@ enum Refine {
     static func history(id: Int64?, days: Int) throws -> [Row] {
         var db: OpaquePointer?, stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt); sqlite3_close(db) }
-        guard sqlite3_open_v2(SottoConfig.dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-            throw BenchError("Cannot open Sotto history")
+        guard sqlite3_open_v2(MurmConfig.dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            throw BenchError("Cannot open Murm history")
         }
         let query = id == nil
             ? "SELECT id,created_at,audio_path,audio_status,duration_s,failure_stage FROM history WHERE created_at>=? ORDER BY id"

@@ -16,10 +16,10 @@ enum RuntimeStatusSource: Sendable {
 
 /// Self-contained in-process native runtime orchestrator.
 /// Manages `qwen3_asr_server` (Stage-1 MLX C++), `llama-server` / remote OpenAI API (Stage-2),
-/// native SQLite persistence (`~/.sotto/sotto.db`), and idle auto-unload.
+/// native SQLite persistence (`~/.murm/murm.db`), and idle auto-unload.
 final class NativeEngine: @unchecked Sendable {
-    private let config: SottoConfig
-    let store: SottoStore
+    private let config: MurmConfig
+    let store: MurmStore
     private let modelStore: HFModelStore
     private let asr: NativeASRSupervisor
     private let llm: NativeLLMService
@@ -27,9 +27,9 @@ final class NativeEngine: @unchecked Sendable {
 
     private var watchdogTask: Task<Void, Never>?
 
-    init(config: SottoConfig = SottoConfig.load()) {
+    init(config: MurmConfig = MurmConfig.load()) {
         self.config = config
-        self.store = SottoStore(config: config)
+        self.store = MurmStore(config: config)
         self.modelStore = HFModelStore()
         self.asr = NativeASRSupervisor(config: config, modelStore: modelStore)
         self.llm = NativeLLMService(config: config, modelStore: modelStore)
@@ -294,8 +294,8 @@ final class NativeEngine: @unchecked Sendable {
 // MARK: - Active Dictation Session
 
 actor NativeDictationSession {
-    private let config: SottoConfig
-    private let store: SottoStore
+    private let config: MurmConfig
+    private let store: MurmStore
     private let asr: NativeASRSupervisor
     private let llm: NativeLLMService
     private let ws: URLSessionWebSocketTask?
@@ -320,8 +320,8 @@ actor NativeDictationSession {
     private var pcmPumpTask: Task<Void, Never>?
 
     init(
-        config: SottoConfig,
-        store: SottoStore,
+        config: MurmConfig,
+        store: MurmStore,
         asr: NativeASRSupervisor,
         llm: NativeLLMService,
         ws: URLSessionWebSocketTask?,

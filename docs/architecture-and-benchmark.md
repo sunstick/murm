@@ -1,10 +1,10 @@
-# Sotto native architecture
+# Murm native architecture
 
-The SwiftUI menu bar app captures mono PCM at 16 kHz. [NativeEngine](../macos/Sources/SottoApp/Runtime/NativeEngine.swift) coordinates recording, model startup and teardown. Its workers bind to loopback on dynamically assigned ports. They are private implementation details.
+The SwiftUI menu bar app captures mono PCM at 16 kHz. [NativeEngine](../macos/Sources/MurmApp/Runtime/NativeEngine.swift) coordinates recording, model startup and teardown. Its workers bind to loopback on dynamically assigned ports. They are private implementation details.
 
-1. [NativeASRSupervisor](../macos/Sources/SottoApp/Runtime/NativeASRSupervisor.swift) runs sglang-omni’s C++ MLX speech server. The default model is Qwen3-ASR-1.7B-4bit. WebSocket previews run during speech. On release, audio up to five seconds uses full decoding. Longer audio normally reuses the realtime session. If previews fail, the complete WAV can still be decoded.
-2. [NativeLLMService](../macos/Sources/SottoApp/Runtime/NativeLLMService.swift) runs llama-server with Qwen3-4B-Instruct-2507 Q4_K_M, one slot, prefix caching and reasoning disabled. Raw mode bypasses generation. Optional clause pipelining overlaps cleanup with recognition. Commands rewrite a selection. Configuring a remote cleanup endpoint can send text outside the Mac.
-3. [SottoStore](../macos/Sources/SottoApp/Runtime/SottoStore.swift) keeps SQLite history, vocabulary and snippets. Recordings have separate retention and disk limits. See [recording settings](../README.md#local-history-and-recording-retention). The app never runs automatic background review.
+1. [NativeASRSupervisor](../macos/Sources/MurmApp/Runtime/NativeASRSupervisor.swift) runs sglang-omni’s C++ MLX speech server. The default model is Qwen3-ASR-1.7B-4bit. WebSocket previews run during speech. On release, audio up to five seconds uses full decoding. Longer audio normally reuses the realtime session. If previews fail, the complete WAV can still be decoded.
+2. [NativeLLMService](../macos/Sources/MurmApp/Runtime/NativeLLMService.swift) runs llama-server with Qwen3-4B-Instruct-2507 Q4_K_M, one slot, prefix caching and reasoning disabled. Raw mode bypasses generation. Optional clause pipelining overlaps cleanup with recognition. Commands rewrite a selection. Configuring a remote cleanup endpoint can send text outside the Mac.
+3. [MurmStore](../macos/Sources/MurmApp/Runtime/MurmStore.swift) keeps SQLite history, vocabulary and snippets. Recordings have separate retention and disk limits. See [recording settings](../README.md#local-history-and-recording-retention). The app never runs automatic background review.
 
 ## Builds
 

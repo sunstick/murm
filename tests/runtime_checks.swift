@@ -3,8 +3,8 @@ import Foundation
 @main
 enum RuntimeChecks {
     static func main() async throws {
-        let terms = ["MLX", "Sotto", "飞书"]
-        let prompt = Prompts.buildASRHotwordPrompt(terms: terms, modelRepo: SottoConfig().asrModelRepo)
+        let terms = ["MLX", "Murm", "飞书"]
+        let prompt = Prompts.buildASRHotwordPrompt(terms: terms, modelRepo: MurmConfig().asrModelRepo)
         precondition(prompt.contains("飞书") && !prompt.contains("MLX"))
         let snippets = [SnippetEntry(trigger: "我的邮箱", expansion: "test@example.com")]
         precondition(Prompts.applySnippets("我的邮箱。", snippets: snippets) == "test@example.com")

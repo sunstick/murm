@@ -49,7 +49,7 @@ After implementing `sottod` with `qwen3_asr_server`'s `/v1/realtime` WebSocket +
 | **Offline file · 11.85s bilingual (`clean`)** | 4,133 ms | **`1,702.7 ms`** (`ASR 471 ms` + `LLM 1,227 ms`, TTFT `442 ms`) | **2.4×** |
 | **Offline file · 9.99s English (`clean`)** | 4,369 ms | **`1,819.1 ms`** | **2.4×** |
 | **Offline file · 4.53s bilingual (`raw`, no LLM)** | 246 ms | **`249.5 ms`** | — |
-| **Warm dual-server unified memory → after `sotto unload --target llm`** | — | **`3,343 MB` → `776 MB`** | **-2.57 GB instant** |
+| **Warm dual-server unified memory → after `murm unload --target llm`** | — | **`3,343 MB` → `776 MB`** | **-2.57 GB instant** |
 
 ### 2.5 Phase 2 Verified Clause-Level Streaming Pipelining & Command Mode
 
@@ -59,7 +59,7 @@ Running the 25.14s long dictation clip (`04_long_list_dictation.wav`) in real-ti
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `pipeline=False` (Phase 1) | 0 / 0 | 665.0 ms | 3,739.5 ms | 4,412.3 ms | 3,349 MB |
 | **`pipeline=True` (Phase 2)** | **4 / 4** | 1,457.2 ms | **`200.4 ms` (18.7× faster)** | **`1,659.2 ms` (2.66× faster)** | 3,577 MB |
-| **Voice Command Mode (`sotto cmd`, warm KV hit)** | — | — | **`880.6 ms`** | **`880.6 ms`** | 3,577 MB |
+| **Voice Command Mode (`murm cmd`, warm KV hit)** | — | — | **`880.6 ms`** | **`880.6 ms`** | 3,577 MB |
 
 ---
 

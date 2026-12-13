@@ -9,8 +9,8 @@ import os
 /// `CADefaultDeviceAggregate` device and avoids macOS `AUHAL` device-switch listener leaks that can
 /// stall `AVAudioIOUnit_OSX::_GetHWFormat` in an infinite loop on the main thread.
 final class AudioCapture: @unchecked Sendable {
-    private let lifecycleQueue = DispatchQueue(label: "com.sunstick.sotto.audio.lifecycle", qos: .userInitiated)
-    private let pcmQueue = DispatchQueue(label: "com.sunstick.sotto.audio.pcm", qos: .userInitiated)
+    private let lifecycleQueue = DispatchQueue(label: "com.sunstick.murm.audio.lifecycle", qos: .userInitiated)
+    private let pcmQueue = DispatchQueue(label: "com.sunstick.murm.audio.pcm", qos: .userInitiated)
 
     private var activeSession: CaptureSession?
     private var pendingPCM = Data()
@@ -57,7 +57,7 @@ final class AudioCapture: @unchecked Sendable {
                     self.stateLock.withLock { $0 &+= 1 }
                 }
                 finish(.failure(NSError(
-                    domain: "SottoAudio",
+                    domain: "MurmAudio",
                     code: -4,
                     userInfo: [NSLocalizedDescriptionKey: "Microphone startup timed out (CoreAudio busy)."]
                 )))
@@ -145,7 +145,7 @@ final class AudioCapture: @unchecked Sendable {
     private func startWithLiveInputDeviceOnLifecycleQueue(expectedGeneration: UInt64) throws {
         guard let deviceID = resolveLiveInputDeviceID() else {
             throw NSError(
-                domain: "SottoAudio",
+                domain: "MurmAudio",
                 code: -1,
                 userInfo: [NSLocalizedDescriptionKey: "No active microphone found (check Sound Input settings and macOS Mic permission)."]
             )

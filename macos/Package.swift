@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "SottoApp",
+    name: "MurmApp",
     platforms: [
         .macOS(.v14),
     ],
     products: [
-        .executable(name: "Sotto", targets: ["SottoApp"]),
+        .executable(name: "Murm", targets: ["MurmApp"]),
     ],
     targets: [
         .executableTarget(
-            name: "SottoApp",
-            path: "Sources/SottoApp",
+            name: "MurmApp",
+            path: "Sources/MurmApp",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AudioToolbox"),

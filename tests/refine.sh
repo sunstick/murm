@@ -3,12 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export SOTTO_HOME="$work"
+export MURM_HOME="$work"
 refine() { bash bench/run.sh refine "$@"; }
 wav="$work/recordings/2026-12-12/1.wav"
 mkdir -p "$(dirname "$wav")"
 say -v Tingting --file-format=WAVE --data-format=LEI16@16000 -o "$wav" '写成一个 design 文档。'
-sqlite3 "$work/sotto.db" <<SQL
+sqlite3 "$work/murm.db" <<SQL
 CREATE TABLE history(id INTEGER, created_at REAL, audio_path TEXT, audio_status TEXT,
 duration_s REAL, failure_stage TEXT, raw_text TEXT, pre_snippet_text TEXT, clean_text TEXT,
 mode TEXT, style TEXT, context TEXT, dictionary_json TEXT);
@@ -30,7 +30,7 @@ test "$(wc -l < "$work/mistakes.jsonl")" -eq 1
 cmp "$wav" "$work"/mistakes/audio/*.wav
 rm "$wav"
 if [[ "$*" == "--models" ]]; then
-  gguf="$HOME/.sotto/models/gguf/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+  gguf="$HOME/.murm/models/gguf/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
   for mode in asr llm e2e; do
     refine replay "$mode" --id 1 --gguf "$gguf" | tee "$work/report"
     grep -q 'Compared 1, skipped 0' "$work/report"

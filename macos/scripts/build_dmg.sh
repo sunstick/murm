@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds a 100% native, Python-free, self-contained Sotto-v<version>-arm64.dmg
+# Builds a 100% native, Python-free, self-contained Murm-v<version>-arm64.dmg
 # containing:
-#   - Native SwiftUI/AppKit Sotto.app (in-process SQLite3, HF downloader, AudioQueue)
+#   - Native SwiftUI/AppKit Murm.app (in-process SQLite3, HF downloader, AudioQueue)
 #   - Prebuilt sglang_omni_mlx native C++ `qwen3_asr_server` + MLX Metal runtime libs
 #   - Prebuilt llama.cpp native C++ `llama-server` + Metal dylibs (Stage-2 local LLM)
 #
@@ -18,12 +18,12 @@ DEFAULT_VERSION="$(plutil -extract CFBundleShortVersionString raw "$MACOS_DIR/In
 VERSION="${1:-$DEFAULT_VERSION}"
 DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
-DIST_DIR="${SOTTO_DIST_DIR:-$MACOS_DIR/dist}"
+DIST_DIR="${MURM_DIST_DIR:-$MACOS_DIR/dist}"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
-APP_BUNDLE="$STAGE_DIR/Sotto.app"
-DMG_PATH="$DIST_DIR/Sotto-v${VERSION}-arm64.dmg"
+APP_BUNDLE="$STAGE_DIR/Murm.app"
+DMG_PATH="$DIST_DIR/Murm-v${VERSION}-arm64.dmg"
 RUNTIME_SRC="$PROJECT_ROOT/.runtime/bin"
 ASR_SRC="$RUNTIME_SRC/qwen3_asr_server"
 LLAMA_SRC="$RUNTIME_SRC/llama-server"
@@ -52,16 +52,16 @@ if [[ ! -x "$LLAMA_SRC" ]]; then
 fi
 test -x "$LLAMA_SRC" || { echo "Missing $LLAMA_SRC. Run bash scripts/fetch_llama_server.sh first." >&2; exit 1; }
 
-echo "==> [1/5] Building Sotto Swift executable (Release, arm64)..."
+echo "==> [1/5] Building Murm Swift executable (Release, arm64)..."
 cd "$MACOS_DIR"
 MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" swift build -c release --arch arm64
-BIN_PATH="$(MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" swift build -c release --arch arm64 --show-bin-path)/Sotto"
+BIN_PATH="$(MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" swift build -c release --arch arm64 --show-bin-path)/Murm"
 test -x "$BIN_PATH" || { echo "Built binary not found at $BIN_PATH" >&2; exit 1; }
 
-echo "==> [2/5] Assembling Python-free native Sotto.app..."
+echo "==> [2/5] Assembling Python-free native Murm.app..."
 APP_RUNTIME="$APP_BUNDLE/Contents/Resources/runtime/bin"
 mkdir -p "$DIST_DIR" "$APP_BUNDLE/Contents/MacOS" "$APP_RUNTIME"
-cp -f "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/Sotto"
+cp -f "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/Murm"
 cp -f "$MACOS_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp -f "$MACOS_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
@@ -123,13 +123,13 @@ if [[ "$MINOS_FAIL" -ne 0 ]]; then
   exit 1
 fi
 
-echo "==> [4/5] Signing standalone native Sotto.app..."
-SIGN_ID="${SOTTO_SIGN_IDENTITY:-}"
+echo "==> [4/5] Signing standalone native Murm.app..."
+SIGN_ID="${MURM_SIGN_IDENTITY:-}"
 if [[ "$SIGN_ID" == "adhoc" || "$SIGN_ID" == "-" ]]; then
   SIGN_ID=""
 elif [[ -z "$SIGN_ID" ]]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -En 's/.*"(Developer ID Application:[^"]*|Sotto Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
+    | sed -En 's/.*"(Developer ID Application:[^"]*|Murm Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
 fi
 
 USE_HARDENED_RUNTIME=false
@@ -153,7 +153,7 @@ while IFS= read -r -d '' bin; do
   fi
 done < <(find "$APP_BUNDLE/Contents/Resources" -type f \( -name "*.dylib" -o -perm -111 \) -print0)
 
-ENTITLEMENTS="$MACOS_DIR/Sotto.entitlements"
+ENTITLEMENTS="$MACOS_DIR/Murm.entitlements"
 if [[ -n "$SIGN_ID" ]]; then
   APP_SIGN_ARGS=(--force --sign "$SIGN_ID")
   if [[ "$USE_HARDENED_RUNTIME" == true ]]; then
@@ -164,7 +164,7 @@ if [[ -n "$SIGN_ID" ]]; then
   fi
   codesign "${APP_SIGN_ARGS[@]}" "$APP_BUNDLE"
 else
-  codesign --force --sign - --identifier com.sunstick.sotto "$APP_BUNDLE"
+  codesign --force --sign - --identifier com.sunstick.murm "$APP_BUNDLE"
 fi
 codesign --verify --strict "$APP_BUNDLE"
 
@@ -185,7 +185,7 @@ echo "==> [5/5] Packaging $DMG_PATH ..."
 ln -s /Applications "$STAGE_DIR/Applications"
 rm -f "$DMG_PATH"
 hdiutil create \
-  -volname "Sotto v${VERSION}" \
+  -volname "Murm v${VERSION}" \
   -srcfolder "$STAGE_DIR" \
   -ov \
   -format UDZO \

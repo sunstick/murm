@@ -98,7 +98,7 @@ struct FloatingHUDView: View {
                 WaveformBars(level: controller.audioLevel, tint: isCommand ? .purple : .cyan)
                     .frame(width: 48, height: 18)
 
-                Text(isCommand ? "Command" : "Sotto · \(style)")
+                Text(isCommand ? "Command" : "Murm · \(style)")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.92))
 

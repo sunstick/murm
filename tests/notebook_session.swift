@@ -1,20 +1,20 @@
 import Foundation
 import SQLite3
 
-/// Run only in a new, empty SOTTO_HOME. The fixture is synthetic PCM, no mic or pasteboard.
+/// Run only in a new, empty MURM_HOME. The fixture is synthetic PCM, no mic or pasteboard.
 @main
 enum NotebookSessionTest {
     static func main() async throws {
-        let home = SottoConfig.sottoHome
-        guard ProcessInfo.processInfo.environment["SOTTO_HOME"] != nil,
-              !FileManager.default.fileExists(atPath: SottoConfig.dbURL.path) else {
+        let home = MurmConfig.murmHome
+        guard ProcessInfo.processInfo.environment["MURM_HOME"] != nil,
+              !FileManager.default.fileExists(atPath: MurmConfig.dbURL.path) else {
             throw CocoaError(.fileWriteFileExists)
         }
         let pcm = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
-        var cfg = SottoConfig()
+        var cfg = MurmConfig()
         cfg.llmGGUFFile = CommandLine.arguments[2]
         cfg.save()
-        precondition(SottoConfig.load().recordings == cfg.recordings)
+        precondition(MurmConfig.load().recordings == cfg.recordings)
 
         func session(_ engine: NativeEngine, mode: String = "clean") async throws -> NativeDictationSession {
             let stream = AsyncStream<Data> { sink in
@@ -63,7 +63,7 @@ enum NotebookSessionTest {
         let all = await store.storageSnapshot()
         precondition(all.files.count == 3)
         var db: OpaquePointer?
-        precondition(sqlite3_open_v2(SottoConfig.dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+        precondition(sqlite3_open_v2(MurmConfig.dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
         defer { sqlite3_close(db) }
         var stmt: OpaquePointer?
         let sql = """

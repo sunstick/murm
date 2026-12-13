@@ -15,7 +15,7 @@
     "README",
     "C++",
     "Kubernetes",
-    "Sotto",
+    "Murm",
     "张伟 (人名)",
     "Qwen3.5",
     "staging"
@@ -237,12 +237,12 @@
       "id": "glossary_terms",
       "style": "default",
       "raw": "让张伟把 coober netties 的配置推到 staging 环境，然后跟 so toe 那边同步一下。",
-      "expected": "让张伟把 Kubernetes 的配置推到 staging 环境，然后跟 Sotto 那边同步一下。",
+      "expected": "让张伟把 Kubernetes 的配置推到 staging 环境，然后跟 Murm 那边同步一下。",
       "must": [
         "张伟",
         "Kubernetes",
         "staging",
-        "Sotto"
+        "Murm"
       ],
       "lang": "zh"
     },

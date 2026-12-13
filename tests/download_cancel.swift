@@ -7,7 +7,7 @@ enum DownloadTest {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let port = startSlowServer(in: root)
-        setenv("SOTTO_HOME", root.path, 1)
+        setenv("MURM_HOME", root.path, 1)
         setenv("HF_HUB_CACHE", root.path, 1)
         setenv("HF_ENDPOINT", "http://127.0.0.1:" + String(port), 1)
         unsetenv("HF_TOKEN")
@@ -18,7 +18,7 @@ enum DownloadTest {
         }
         func waitFor(_ file: String) async throws {
             for _ in 0..<500 {
-                if FileManager.default.fileExists(atPath: SottoConfig.sottoHome.appendingPathComponent(file).path) {
+                if FileManager.default.fileExists(atPath: MurmConfig.murmHome.appendingPathComponent(file).path) {
                     return
                 }
                 try await Task.sleep(for: .milliseconds(10))

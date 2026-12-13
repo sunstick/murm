@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="assets/logo.png" width="128" height="128" alt="Sotto logo" />
+  <img src="assets/logo.png" width="128" height="128" alt="Murm logo" />
 </p>
 
-<h1 align="center">Sotto</h1>
+<h1 align="center">Murm</h1>
 
 <p align="center">
   <strong>Private, 100% local voice dictation for Mac</strong> — hold a key, speak naturally (English, Chinese, or mixed), release, and clean text appears right where your cursor is.
 </p>
 
 <p align="center">
-  <a href="https://github.com/sunstick/sotto/releases/latest"><strong>⬇️ Download Sotto.dmg (Apple Silicon)</strong></a> ·
+  <a href="https://github.com/sunstick/murm/releases/latest"><strong>⬇️ Download Murm.dmg (Apple Silicon)</strong></a> ·
   <a href="#install">Install</a> ·
   <a href="#how-to-use">How to Use</a> ·
   <a href="#faq--uninstall">FAQ &amp; Uninstall</a> ·
@@ -18,7 +18,7 @@
 
 ---
 
-### Why Sotto?
+### Why Murm?
 
 - **Hold to talk anywhere** — Hold Right Option (`⌥`), speak, and release. Clean text pastes straight into Slack, Cursor, Mail, Chrome, or Notes without overwriting your clipboard.
 - **Cleans up natural speech** — Strips filler words (*"um"*, *"uh"*, *"嗯"*, *"那个"*), resolves mid-sentence self-corrections (*"3pm, wait no, 4pm"* → *"4pm"*), and handles Chinese + English code-switching smoothly.
@@ -35,17 +35,17 @@
 
 Zero Homebrew, zero Python, zero Xcode, and zero compiling required.
 
-1. Download the latest **`Sotto-v*-arm64.dmg`** from [**GitHub Releases**](https://github.com/sunstick/sotto/releases/latest).
-2. Open the `.dmg` and drag **Sotto** into **`/Applications`** (or **`~/Applications`** on non-admin corporate Macs).
-3. **First launch** — clear macOS Gatekeeper's unsigned-app quarantine flag once and open Sotto:
+1. Download the latest **`Murm-v*-arm64.dmg`** from [**GitHub Releases**](https://github.com/sunstick/murm/releases/latest).
+2. Open the `.dmg` and drag **Murm** into **`/Applications`** (or **`~/Applications`** on non-admin corporate Macs).
+3. **First launch** — clear macOS Gatekeeper's unsigned-app quarantine flag once and open Murm:
    ```bash
-   xattr -cr /Applications/Sotto.app 2>/dev/null || xattr -cr ~/Applications/Sotto.app
-   open -a Sotto
+   xattr -cr /Applications/Murm.app 2>/dev/null || xattr -cr ~/Applications/Murm.app
+   open -a Murm
    ```
 4. Click the **`waveform`** icon in the top macOS menu bar:
    - Click **Grant** to allow **Microphone** access.
    - Click **Grant Accessibility** for single-key hold-to-talk + auto-paste (personal Mac), **or** click **Use Clipboard Mode** on locked-down corporate / MDM Macs (uses zero-permission **`⌥ + Space`** + ready chime + `⌘V`).
-   - Click **Start & Warm** — on first run, Sotto downloads the default models into `~/.sotto/models`, reusing compatible Hugging Face cache files.
+   - Click **Start & Warm** — on first run, Murm downloads the default models into `~/.murm/models`, reusing compatible Hugging Face cache files.
    - Once the status dot turns green, hold your hotkey anywhere to dictate!
 
 <details>
@@ -56,16 +56,16 @@ Use Apple Silicon, Xcode Command Line Tools, CMake and Ninja.
 ```bash
 xcode-select --install  # if needed
 brew install cmake ninja
-git clone https://github.com/sunstick/sotto.git
-cd sotto
+git clone https://github.com/sunstick/murm.git
+cd murm
 bash scripts/install.sh --no-install
-open macos/dist/Sotto.app
+open macos/dist/Murm.app
 ```
 
-- Run `bash scripts/install.sh` without the flag to install the app. Quit the existing copy first. Choose **Start & Warm** inside Sotto to download models.
-- To package a self-contained disk image, run `bash macos/scripts/build_dmg.sh`. Use `SOTTO_DIST_DIR` with an absolute path to isolate a test build.
+- Run `bash scripts/install.sh` without the flag to install the app. Quit the existing copy first. Choose **Start & Warm** inside Murm to download models.
+- To package a self-contained disk image, run `bash macos/scripts/build_dmg.sh`. Use `MURM_DIST_DIR` with an absolute path to isolate a test build.
 - The build downloads pinned MLX native files, sglang-omni and llama.cpp. It requires no Python interpreter or virtual environment. Set `SGLANG_OMNI_DIR` to reuse an existing source checkout.
-- **Keep macOS permissions across local rebuilds**: ad-hoc signatures reset TCC permissions on recompile. Create a self-signed **Code Signing** certificate named `Sotto Dev` in **Keychain Access → Certificate Assistant → Create a Certificate…**, then run `bash macos/scripts/build_app.sh --install`.
+- **Keep macOS permissions across local rebuilds**: ad-hoc signatures reset TCC permissions on recompile. Create a self-signed **Code Signing** certificate named `Murm Dev` in **Keychain Access → Certificate Assistant → Create a Certificate…**, then run `bash macos/scripts/build_app.sh --install`.
 - **Remove local C++/Swift build intermediates**: `rm -rf .build macos/.build`.
 
 </details>
@@ -99,11 +99,11 @@ Click the **`waveform`** icon in the menu bar to:
 
 Open **Recordings & Storage** in the menu bar to turn recording on or off, set limits, check the last save, or delete recent audio by recording, date or all at once. Choose **Save Changes** to apply settings immediately. Lowering limits can delete older WAVs. Deleting recent audio keeps text history and separately archived copies.
 
-By default, the native app keeps up to **2 GB** of local WAVs for **180 days** under `~/.sotto/recordings/`. It prunes oldest first and skips new audio if saving it would leave less than **2 GB** free. Turning recording off lets existing files expire. Cancelled dictations are discarded. A committed dictation whose inference fails can still retain audio and a failure label. No background AI review runs.
+By default, the native app keeps up to **2 GB** of local WAVs for **180 days** under `~/.murm/recordings/`. It prunes oldest first and skips new audio if saving it would leave less than **2 GB** free. Turning recording off lets existing files expire. Cancelled dictations are discarded. A committed dictation whose inference fails can still retain audio and a failure label. No background AI review runs.
 
-History in `~/.sotto/sotto.db` includes app/window context, style, glossary, model and prompt versions, raw transcript, text before snippet expansion and final output. Treat both history and audio as sensitive.
+History in `~/.murm/murm.db` includes app/window context, style, glossary, model and prompt versions, raw transcript, text before snippet expansion and final output. Treat both history and audio as sensitive.
 
-For direct edits to `~/.sotto/config.json`, relaunch the app after saving. Units are decimal MB.
+For direct edits to `~/.murm/config.json`, relaunch the app after saving. Units are decimal MB.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -115,21 +115,21 @@ For direct edits to `~/.sotto/config.json`, relaunch the app after saving. Units
 
 Setting the age, audio budget or file count to zero clears tracked rolling recordings at launch. To pause capture without clearing them, use `save_recent_audio`.
 
-The optional [`$sotto-refine` workflow](bench/README.md) runs separately. Archived cases have separate retention.
+The optional [`$murm-refine` workflow](bench/README.md) runs separately. Archived cases have separate retention.
 
 ## FAQ & Uninstall
 
-- **macOS says *"Sotto is damaged"* or *"Apple could not verify Sotto"***
-  Sotto is an open-source indie build without a paid Apple notarization certificate. Run `xattr -cr /Applications/Sotto.app` (or `~/Applications/Sotto.app`) once in Terminal, then open it again.
+- **macOS says *"Murm is damaged"* or *"Apple could not verify Murm"***
+  Murm is an open-source indie build without a paid Apple notarization certificate. Run `xattr -cr /Applications/Murm.app` (or `~/Applications/Murm.app`) once in Terminal, then open it again.
 
 - **Corporate / MDM Mac without admin access or Accessibility permission**
-  Drag `Sotto.app` into `~/Applications` instead of `/Applications`, then click **Use Clipboard Mode** in the menu bar. Sotto will use Carbon `RegisterEventHotKey` (`⌥ + Space`) with zero system permissions required.
+  Drag `Murm.app` into `~/Applications` instead of `/Applications`, then click **Use Clipboard Mode** in the menu bar. Murm will use Carbon `RegisterEventHotKey` (`⌥ + Space`) with zero system permissions required.
 
 - **Lower memory use**
-  Choose Raw mode and unload the LLM. For a smaller cleanup model set both `llm_gguf_repo` and `llm_gguf_file` in `~/.sotto/config.json` and relaunch. The old `llm_model_repo` setting no longer controls the app.
+  Choose Raw mode and unload the LLM. For a smaller cleanup model set both `llm_gguf_repo` and `llm_gguf_file` in `~/.murm/config.json` and relaunch. The old `llm_model_repo` setting no longer controls the app.
 
 - **Uninstall**
-  Quit Sotto and move the app to Trash. Keep `~/.sotto` to retain history, recordings, vocabulary, settings and model downloads. Removing that directory also removes archived cases. Hugging Face caches may be shared by other apps.
+  Quit Murm and move the app to Trash. Keep `~/.murm` to retain history, recordings, vocabulary, settings and model downloads. Removing that directory also removes archived cases. Hugging Face caches may be shared by other apps.
 
 ## Architecture and migration
 

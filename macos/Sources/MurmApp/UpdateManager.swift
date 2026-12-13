@@ -24,7 +24,7 @@ enum UpdateState: Equatable {
     case failed(message: String, release: AppReleaseInfo?)
 }
 
-/// Checks GitHub Releases for newer versions of Sotto and performs verified 1-click DMG upgrades.
+/// Checks GitHub Releases for newer versions of Murm and performs verified 1-click DMG upgrades.
 @MainActor
 final class UpdateManager: ObservableObject {
     @Published var state: UpdateState = .idle
@@ -40,7 +40,7 @@ final class UpdateManager: ObservableObject {
 
     init(
         repoOwner: String = "sunstick",
-        repoName: String = "sotto",
+        repoName: String = "murm",
         currentVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     ) {
         self.repoOwner = repoOwner
@@ -127,7 +127,7 @@ final class UpdateManager: ObservableObject {
         let url = URL(string: "https://api.github.com/repos/\(repoOwner)/\(repoName)/releases/latest")!
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("Sotto/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Murm/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse else {
@@ -135,7 +135,7 @@ final class UpdateManager: ObservableObject {
         }
         guard http.statusCode == 200 else {
             throw NSError(
-                domain: "SottoUpdater",
+                domain: "MurmUpdater",
                 code: http.statusCode,
                 userInfo: [NSLocalizedDescriptionKey: "GitHub API returned HTTP \(http.statusCode)."]
             )
@@ -178,7 +178,7 @@ final class UpdateManager: ObservableObject {
 
         let fm = FileManager.default
         let cacheRoot = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/com.sunstick.sotto/updates", isDirectory: true)
+            .appendingPathComponent("Library/Caches/com.sunstick.murm/updates", isDirectory: true)
         let dmgPath = cacheRoot.appendingPathComponent(dmgName)
         let stageDir = cacheRoot.appendingPathComponent("stage-\(UUID().uuidString)", isDirectory: true)
 
@@ -214,15 +214,15 @@ final class UpdateManager: ObservableObject {
                 try await verifySHA256(fileURL: downloadedFile, dmgName: dmgName, shaURL: shaURL)
             }
 
-            // 3. Mount DMG and stage Sotto.app
+            // 3. Mount DMG and stage Murm.app
             state = .installing(release: release, stage: "Mounting disk image…")
             let stagedApp = try await Task.detached(priority: .userInitiated) {
                 try Self.extractAppFromDMG(dmgURL: downloadedFile, stageDir: stageDir)
             }.value
 
-            // Preserve local "Sotto Dev" signing when upgrading a dev-signed install with an ad-hoc release
+            // Preserve local "Murm Dev" signing when upgrading a dev-signed install with an ad-hoc release
             let currentAppURL = Self.targetAppBundleURL()
-            if Self.hasSigningAuthority("Sotto Dev", at: currentAppURL),
+            if Self.hasSigningAuthority("Murm Dev", at: currentAppURL),
                Self.isAdHocSigned(at: stagedApp)
             {
                 state = .installing(release: release, stage: "Preserving local signing…")
@@ -230,7 +230,7 @@ final class UpdateManager: ObservableObject {
             }
 
             // 4. Stop native workers so the new version starts its updated runtime
-            state = .installing(release: release, stage: "Restarting Sotto…")
+            state = .installing(release: release, stage: "Restarting Murm…")
             await beforeRestart()
 
             // 5. Atomically swap target .app and relaunch
@@ -255,13 +255,13 @@ final class UpdateManager: ObservableObject {
 
     private func verifySHA256(fileURL: URL, dmgName: String, shaURL: URL) async throws {
         var req = URLRequest(url: shaURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        req.setValue("Sotto/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Murm/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let text = String(data: data, encoding: .utf8)
         else {
             throw NSError(
-                domain: "SottoUpdater",
+                domain: "MurmUpdater",
                 code: -10,
                 userInfo: [NSLocalizedDescriptionKey: "Failed to fetch SHA256SUMS.txt for verification."]
             )
@@ -269,7 +269,7 @@ final class UpdateManager: ObservableObject {
 
         guard let expectedHash = Self.parseExpectedSHA256(from: text, fileName: dmgName) else {
             throw NSError(
-                domain: "SottoUpdater",
+                domain: "MurmUpdater",
                 code: -11,
                 userInfo: [NSLocalizedDescriptionKey: "Could not find \(dmgName) entry in SHA256SUMS.txt."]
             )
@@ -281,7 +281,7 @@ final class UpdateManager: ObservableObject {
 
         guard actualHash.lowercased() == expectedHash.lowercased() else {
             throw NSError(
-                domain: "SottoUpdater",
+                domain: "MurmUpdater",
                 code: -12,
                 userInfo: [NSLocalizedDescriptionKey: "Downloaded DMG failed SHA-256 checksum verification."]
             )
@@ -337,7 +337,7 @@ final class UpdateManager: ObservableObject {
               let mountPoint = entities.compactMap({ $0["mount-point"] as? String }).first
         else {
             throw NSError(
-                domain: "SottoUpdater",
+                domain: "MurmUpdater",
                 code: -20,
                 userInfo: [NSLocalizedDescriptionKey: "Failed to mount update disk image."]
             )
@@ -349,13 +349,13 @@ final class UpdateManager: ObservableObject {
 
         let mountURL = URL(fileURLWithPath: mountPoint, isDirectory: true)
         let contents = try fm.contentsOfDirectory(at: mountURL, includingPropertiesForKeys: nil)
-        guard let sourceApp = contents.first(where: { $0.lastPathComponent == "Sotto.app" })
+        guard let sourceApp = contents.first(where: { $0.lastPathComponent == "Murm.app" })
             ?? contents.first(where: { $0.pathExtension == "app" })
         else {
             throw NSError(
-                domain: "SottoUpdater",
+                domain: "MurmUpdater",
                 code: -21,
-                userInfo: [NSLocalizedDescriptionKey: "No Sotto.app bundle found inside the downloaded DMG."]
+                userInfo: [NSLocalizedDescriptionKey: "No Murm.app bundle found inside the downloaded DMG."]
             )
         }
 
@@ -364,16 +364,16 @@ final class UpdateManager: ObservableObject {
         if let infoData = try? Data(contentsOf: infoPlistURL),
            let info = try? PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any],
            let bundleID = info["CFBundleIdentifier"] as? String,
-           bundleID != "com.sunstick.sotto"
+           bundleID != "com.sunstick.murm"
         {
             throw NSError(
-                domain: "SottoUpdater",
+                domain: "MurmUpdater",
                 code: -22,
                 userInfo: [NSLocalizedDescriptionKey: "Unexpected bundle identifier (\(bundleID)) in update image."]
             )
         }
 
-        let stagedApp = stageDir.appendingPathComponent("Sotto.app", isDirectory: true)
+        let stagedApp = stageDir.appendingPathComponent("Murm.app", isDirectory: true)
         // Use ditto to preserve symlinks, permissions, and bundled runtime libraries
         _ = try runProcess("/usr/bin/ditto", arguments: [sourceApp.path, stagedApp.path])
         // Clear quarantine flag so macOS doesn't block relaunch
@@ -387,7 +387,7 @@ final class UpdateManager: ObservableObject {
         if current.pathExtension == "app" {
             return current
         }
-        return URL(fileURLWithPath: "/Applications/Sotto.app", isDirectory: true)
+        return URL(fileURLWithPath: "/Applications/Murm.app", isDirectory: true)
     }
 
     nonisolated private static func hasSigningAuthority(_ authority: String, at appURL: URL) -> Bool {
@@ -416,13 +416,13 @@ final class UpdateManager: ObservableObject {
         </plist>
         """
         let tmpEnt = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("sotto-ent-\(ProcessInfo.processInfo.processIdentifier).plist")
+            .appendingPathComponent("murm-ent-\(ProcessInfo.processInfo.processIdentifier).plist")
         try? entitlements.write(to: tmpEnt, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: tmpEnt) }
 
         _ = try? runProcess(
             "/usr/bin/codesign",
-            arguments: ["--force", "--entitlements", tmpEnt.path, "--sign", "Sotto Dev", appURL.path]
+            arguments: ["--force", "--entitlements", tmpEnt.path, "--sign", "Murm Dev", appURL.path]
         )
     }
 
@@ -437,7 +437,7 @@ final class UpdateManager: ObservableObject {
 
         if fm.isWritableFile(atPath: parentDir.path) {
             let scriptURL = URL(fileURLWithPath: NSTemporaryDirectory())
-                .appendingPathComponent("sotto-swap-\(oldPID).sh")
+                .appendingPathComponent("murm-swap-\(oldPID).sh")
 
             let script = """
             #!/bin/sh
@@ -447,7 +447,7 @@ final class UpdateManager: ObservableObject {
             BACKUP="${TARGET}.backup"
             CLEANUP=\(shellQuote(cleanupDir.path))
 
-            # Wait up to 15s for the current Sotto process to exit cleanly
+            # Wait up to 15s for the current Murm process to exit cleanly
             i=0
             while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 75 ]; do
               sleep 0.2
@@ -522,7 +522,7 @@ final class UpdateManager: ObservableObject {
         guard proc.terminationStatus == 0 else {
             let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
             throw NSError(
-                domain: "SottoUpdater",
+                domain: "MurmUpdater",
                 code: Int(proc.terminationStatus),
                 userInfo: [NSLocalizedDescriptionKey: (msg?.isEmpty == false ? msg! : "\(launchPath) failed (exit \(proc.terminationStatus))")]
             )
@@ -626,7 +626,7 @@ private final class DMGDownloader: NSObject, URLSessionDownloadDelegate, @unchec
                 lock.lock()
                 self.continuation = cont
                 var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-                req.setValue("SottoUpdater", forHTTPHeaderField: "User-Agent")
+                req.setValue("MurmUpdater", forHTTPHeaderField: "User-Agent")
                 let task = session.downloadTask(with: req)
                 self.task = task
                 lock.unlock()
@@ -678,7 +678,7 @@ private final class DMGDownloader: NSObject, URLSessionDownloadDelegate, @unchec
         }
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             finish(with: .failure(NSError(
-                domain: "SottoUpdater",
+                domain: "MurmUpdater",
                 code: http.statusCode,
                 userInfo: [NSLocalizedDescriptionKey: "Download failed with HTTP \(http.statusCode)."]
             )))

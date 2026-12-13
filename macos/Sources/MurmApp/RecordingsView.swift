@@ -2,7 +2,7 @@ import SwiftUI
 
 @MainActor
 private final class RecordingForm: ObservableObject {
-    @Published var snapshot: SottoStore.StorageSnapshot?
+    @Published var snapshot: MurmStore.StorageSnapshot?
     @Published var draft = RecordingPolicy()
     @Published var date = Date()
     @Published var pendingIDs = Set<Int64>()
@@ -13,7 +13,7 @@ private final class RecordingForm: ObservableObject {
 }
 
 struct RecordingsView: View {
-    let store: SottoStore
+    let store: MurmStore
     @StateObject private var form = RecordingForm()
 
     private func bytes(_ value: Int64) -> String {
@@ -120,7 +120,7 @@ struct RecordingsView: View {
         }
     }
 
-    private func cleanup(_ files: [SottoStore.Recording]) -> some View {
+    private func cleanup(_ files: [MurmStore.Recording]) -> some View {
         let calendar = Calendar.current
         let matches = files.filter { calendar.isDate($0.date, inSameDayAs: form.date) }
         return Section("Manage recent recordings") {

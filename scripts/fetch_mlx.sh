@@ -3,7 +3,7 @@
 # files, C++ headers and runtime, without installing a language package manager.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-cache="${SOTTO_BUILD_DIR:-$root/.build}/native-mlx"
+cache="${MURM_BUILD_DIR:-$root/.build}/native-mlx"
 url="https://files.pythonhosted.org/packages/82/9f/de0f97f5f59cef6335c5a22ce9f262da0f1743f70e7ab080286f5fb3bdee/mlx_metal-0.32.5-py3-none-macosx_14_0_arm64.whl"
 sha=c662c3543b9c5da2cbe121269cdf099d14447a48dac2d4d3e96965df3629c787
 mkdir -p "$cache"

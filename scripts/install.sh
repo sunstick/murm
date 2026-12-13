@@ -20,7 +20,7 @@ bash "$root/scripts/build_sglang_mlx_asr.sh"
 bash "$root/scripts/fetch_llama_server.sh"
 if [[ "$install" == yes ]]; then
   bash "$root/macos/scripts/build_app.sh" --install
-  echo "Open Sotto and choose Start & Warm to download the models."
+  echo "Open Murm and choose Start & Warm to download the models."
 else
   bash "$root/macos/scripts/build_app.sh"
 fi

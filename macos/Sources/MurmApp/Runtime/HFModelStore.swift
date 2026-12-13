@@ -5,7 +5,7 @@ import Foundation
 ///
 /// Guarantees:
 /// - In-flight download deduplication per repo / GGUF key (no concurrent races across actor awaits)
-/// - Completion sentinel (`.sotto_complete`) so partial multi-file downloads are never mistaken as complete
+/// - Completion sentinel (`.murm_complete`) so partial multi-file downloads are never mistaken as complete
 /// - Proper `withTaskCancellationHandler` propagation to `URLSessionDownloadTask`
 actor HFModelStore {
     private enum InFlightKey: Hashable, Sendable {
@@ -16,7 +16,7 @@ actor HFModelStore {
     private let session: URLSession
     private var inFlight: [InFlightKey: InFlightDownload] = [:]
 
-    private static let completeMarkerFile = ".sotto_complete"
+    private static let completeMarkerFile = ".murm_complete"
 
     init() {
         let cfg = URLSessionConfiguration.default
@@ -104,7 +104,7 @@ actor HFModelStore {
             return existing
         }
 
-        // 2. Check Sotto's native model directory (`~/.sotto/models/<org>--<name>/`)
+        // 2. Check Murm's native model directory (`~/.murm/models/<org>--<name>/`)
         let localDir = nativeRepoDir(for: repo)
         if isCompleteNativeModelDir(localDir) {
             return localDir
@@ -119,7 +119,7 @@ actor HFModelStore {
         let needed = files.filter { shouldDownloadRepoFile($0) }
         guard !needed.isEmpty else {
             throw NSError(
-                domain: "SottoModelStore",
+                domain: "MurmModelStore",
                 code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "No model files found in HuggingFace repo \(repo)."]
             )
@@ -176,8 +176,8 @@ actor HFModelStore {
             }
         }
 
-        // 2. Check Sotto native GGUF directory (`~/.sotto/models/gguf/<filename>`)
-        let ggufDir = SottoConfig.modelsDir.appendingPathComponent("gguf", isDirectory: true)
+        // 2. Check Murm native GGUF directory (`~/.murm/models/gguf/<filename>`)
+        let ggufDir = MurmConfig.modelsDir.appendingPathComponent("gguf", isDirectory: true)
         let dest = ggufDir.appendingPathComponent(filename)
         if isNonTrivialFile(dest) {
             return dest
@@ -243,7 +243,7 @@ actor HFModelStore {
 
     private func nativeRepoDir(for repo: String) -> URL {
         let safe = repo.replacingOccurrences(of: "/", with: "--")
-        return SottoConfig.modelsDir.appendingPathComponent(safe, isDirectory: true)
+        return MurmConfig.modelsDir.appendingPathComponent(safe, isDirectory: true)
     }
 
     private func isCompleteNativeModelDir(_ dir: URL) -> Bool {
@@ -315,7 +315,7 @@ actor HFModelStore {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             throw NSError(
-                domain: "SottoModelStore",
+                domain: "MurmModelStore",
                 code: status,
                 userInfo: [NSLocalizedDescriptionKey: "Failed to query HuggingFace repo \(repo) (HTTP \(status))."]
             )
@@ -608,7 +608,7 @@ private final class FastFileDownloader: NSObject, URLSessionDownloadDelegate, @u
     ) {
         if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
             finish(with: .failure(NSError(
-                domain: "SottoModelStore",
+                domain: "MurmModelStore",
                 code: http.statusCode,
                 userInfo: [NSLocalizedDescriptionKey: "Failed to download \(displayName) (HTTP \(http.statusCode))."]
             )))

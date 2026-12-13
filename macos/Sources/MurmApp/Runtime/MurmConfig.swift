@@ -1,7 +1,7 @@
 import Foundation
 
-/// Runtime configuration stored in `~/.sotto/config.json`, preserving legacy keys.
-struct SottoConfig: Sendable {
+/// Runtime configuration stored in `~/.murm/config.json`, preserving legacy keys.
+struct MurmConfig: Sendable {
     var asrModelRepo: String = "mlx-community/Qwen3-ASR-1.7B-4bit"
     var asrCacheLimitMB: Int = 256
     var asrDecodeIntervalMS: Int = 250
@@ -47,24 +47,24 @@ struct SottoConfig: Sendable {
 
     // MARK: - Paths
 
-    static var sottoHome: URL {
-        if let env = ProcessInfo.processInfo.environment["SOTTO_HOME"], !env.isEmpty {
+    static var murmHome: URL {
+        if let env = ProcessInfo.processInfo.environment["MURM_HOME"], !env.isEmpty {
             return URL(fileURLWithPath: (env as NSString).expandingTildeInPath, isDirectory: true)
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".sotto", isDirectory: true)
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".murm", isDirectory: true)
     }
 
-    static var dbURL: URL { sottoHome.appendingPathComponent("sotto.db") }
-    static var configURL: URL { sottoHome.appendingPathComponent("config.json") }
-    static var modelsDir: URL { sottoHome.appendingPathComponent("models", isDirectory: true) }
+    static var dbURL: URL { murmHome.appendingPathComponent("murm.db") }
+    static var configURL: URL { murmHome.appendingPathComponent("config.json") }
+    static var modelsDir: URL { murmHome.appendingPathComponent("models", isDirectory: true) }
 
     // MARK: - Load / Save (preserving unknown keys for compatibility)
 
-    static func load() -> SottoConfig {
+    static func load() -> MurmConfig {
         let fm = FileManager.default
-        try? fm.createDirectory(at: sottoHome, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: murmHome, withIntermediateDirectories: true)
 
-        var cfg = SottoConfig()
+        var cfg = MurmConfig()
         guard let data = try? Data(contentsOf: configURL),
               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else {
@@ -112,7 +112,7 @@ struct SottoConfig: Sendable {
 
     func save() {
         let fm = FileManager.default
-        try? fm.createDirectory(at: Self.sottoHome, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: Self.murmHome, withIntermediateDirectories: true)
 
         var dict: [String: Any] = [:]
         if let existing = try? Data(contentsOf: Self.configURL),
@@ -152,7 +152,7 @@ struct SottoConfig: Sendable {
     func resolveASRBinary() -> URL? {
         resolveRuntimeBinary(
             name: "qwen3_asr_server",
-            envVar: "SOTTO_ASR_BINARY",
+            envVar: "MURM_ASR_BINARY",
             configuredPath: configuredASRBinary
         )
     }
@@ -160,7 +160,7 @@ struct SottoConfig: Sendable {
     func resolveLlamaBinary() -> URL? {
         resolveRuntimeBinary(
             name: "llama-server",
-            envVar: "SOTTO_LLAMA_BINARY",
+            envVar: "MURM_LLAMA_BINARY",
             configuredPath: configuredLlamaBinary
         )
     }
@@ -170,8 +170,8 @@ struct SottoConfig: Sendable {
         var candidates: [String] = []
 
         // Priority order:
-        // 1. Explicit env var override (`SOTTO_ASR_BINARY` / `SOTTO_LLAMA_BINARY`)
-        // 2. Bundled binary inside `Sotto.app/Contents/Resources/runtime/bin/`
+        // 1. Explicit env var override (`MURM_ASR_BINARY` / `MURM_LLAMA_BINARY`)
+        // 2. Bundled binary inside `Murm.app/Contents/Resources/runtime/bin/`
         //    (intentionally preferred over legacy `config.json` paths pointing at old dev checkouts)
         // 3. `config.json` path override (fallback for unbundled dev builds)
         // 4. Local workspace / Homebrew fallbacks
@@ -186,8 +186,8 @@ struct SottoConfig: Sendable {
         }
         // 3. Development workspace fallbacks
         let home = fm.homeDirectoryForCurrentUser.path
-        candidates.append("\(home)/workspace/sotto/.runtime/bin/\(name)")
-        candidates.append("\(home)/projects/sotto/.runtime/bin/\(name)")
+        candidates.append("\(home)/workspace/murm/.runtime/bin/\(name)")
+        candidates.append("\(home)/projects/murm/.runtime/bin/\(name)")
         candidates.append("/opt/homebrew/bin/\(name)")
         candidates.append("/usr/local/bin/\(name)")
 

@@ -10,26 +10,26 @@ import SwiftUI
 final class AppController: ObservableObject {
     // User settings
     @Published var mode: DictationMode = .clean {
-        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "sotto.mode") }
+        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "murm.mode") }
     }
     @Published var styleChoice: StyleOption = .auto {
-        didSet { UserDefaults.standard.set(styleChoice.rawValue, forKey: "sotto.style") }
+        didSet { UserDefaults.standard.set(styleChoice.rawValue, forKey: "murm.style") }
     }
     @Published var hotkeyChoice: HotkeyChoice = .optionSpace {
         didSet {
-            UserDefaults.standard.set(hotkeyChoice.rawValue, forKey: "sotto.hotkey")
+            UserDefaults.standard.set(hotkeyChoice.rawValue, forKey: "murm.hotkey")
             hotkeyManager.hotkey = hotkeyChoice
             hotkeyActive = hotkeyManager.start()
         }
     }
     @Published var clausePipelineEnabled: Bool = true {
-        didSet { UserDefaults.standard.set(clausePipelineEnabled, forKey: "sotto.pipeline") }
+        didSet { UserDefaults.standard.set(clausePipelineEnabled, forKey: "murm.pipeline") }
     }
     @Published var soundCueEnabled: Bool = true {
-        didSet { UserDefaults.standard.set(soundCueEnabled, forKey: "sotto.soundCue") }
+        didSet { UserDefaults.standard.set(soundCueEnabled, forKey: "murm.soundCue") }
     }
     @Published var preferClipboardMode: Bool = false {
-        didSet { UserDefaults.standard.set(preferClipboardMode, forKey: "sotto.preferClipboardMode") }
+        didSet { UserDefaults.standard.set(preferClipboardMode, forKey: "murm.preferClipboardMode") }
     }
 
     // Live UI & status state
@@ -110,27 +110,27 @@ final class AppController: ObservableObject {
     }
 
     private func loadSavedSettings() {
-        if let m = UserDefaults.standard.string(forKey: "sotto.mode"), let val = DictationMode(rawValue: m) {
+        if let m = UserDefaults.standard.string(forKey: "murm.mode"), let val = DictationMode(rawValue: m) {
             mode = val
         }
-        if let s = UserDefaults.standard.string(forKey: "sotto.style"), let val = StyleOption(rawValue: s) {
+        if let s = UserDefaults.standard.string(forKey: "murm.style"), let val = StyleOption(rawValue: s) {
             styleChoice = val
         }
-        if UserDefaults.standard.object(forKey: "sotto.preferClipboardMode") != nil {
-            preferClipboardMode = UserDefaults.standard.bool(forKey: "sotto.preferClipboardMode")
+        if UserDefaults.standard.object(forKey: "murm.preferClipboardMode") != nil {
+            preferClipboardMode = UserDefaults.standard.bool(forKey: "murm.preferClipboardMode")
         }
-        if let h = UserDefaults.standard.string(forKey: "sotto.hotkey"), let val = HotkeyChoice(rawValue: h) {
+        if let h = UserDefaults.standard.string(forKey: "murm.hotkey"), let val = HotkeyChoice(rawValue: h) {
             hotkeyChoice = val
         } else {
             // Default to Right Option (best experience with Accessibility); if user explicitly chose
             // Clipboard Mode, use zero-permission Option+Space.
             hotkeyChoice = preferClipboardMode ? .optionSpace : .rightOption
         }
-        if UserDefaults.standard.object(forKey: "sotto.pipeline") != nil {
-            clausePipelineEnabled = UserDefaults.standard.bool(forKey: "sotto.pipeline")
+        if UserDefaults.standard.object(forKey: "murm.pipeline") != nil {
+            clausePipelineEnabled = UserDefaults.standard.bool(forKey: "murm.pipeline")
         }
-        if UserDefaults.standard.object(forKey: "sotto.soundCue") != nil {
-            soundCueEnabled = UserDefaults.standard.bool(forKey: "sotto.soundCue")
+        if UserDefaults.standard.object(forKey: "murm.soundCue") != nil {
+            soundCueEnabled = UserDefaults.standard.bool(forKey: "murm.soundCue")
         }
     }
 
@@ -639,7 +639,7 @@ final class AppController: ObservableObject {
         if recordingWindow?.isVisible != true {
             let host = NSHostingController(rootView: RecordingsView(store: engine.store))
             let window = NSWindow(contentViewController: host)
-            window.title = "Sotto — Recordings & Storage"
+            window.title = "Murm — Recordings & Storage"
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
             window.center()

@@ -28,7 +28,7 @@ final class DictionaryWindowController {
                 rootView: DictionaryManagerView(controller: controller, form: formState)
             )
             let win = NSWindow(contentViewController: hosting)
-            win.title = "Sotto — Dictionary & Snippets"
+            win.title = "Murm — Dictionary & Snippets"
             win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             win.setContentSize(NSSize(width: 480, height: 460))
             win.minSize = NSSize(width: 420, height: 360)
@@ -87,13 +87,13 @@ struct DictionaryManagerView: View {
 
     private var dictionaryView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Add names, technical terms, or acronyms (separate multiple terms with commas). Sotto feeds them into both speech recognition and LLM cleanup immediately.")
+            Text("Add names, technical terms, or acronyms (separate multiple terms with commas). Murm feeds them into both speech recognition and LLM cleanup immediately.")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
-                TextField("e.g. Sotto, sglang-omni, Qwen3-ASR", text: $form.termInput)
+                TextField("e.g. Murm, sglang-omni, Qwen3-ASR", text: $form.termInput)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { addTerms() }
 
@@ -163,7 +163,7 @@ struct DictionaryManagerView: View {
 
     private var snippetsView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Voice snippets replace a spoken phrase or recurring misrecognition automatically (e.g. \"my email\" → your address, or \"骚头\" → \"Sotto\").")
+            Text("Voice snippets replace a spoken phrase or recurring misrecognition automatically (e.g. \"my email\" → your address, or \"骚头\" → \"Murm\").")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

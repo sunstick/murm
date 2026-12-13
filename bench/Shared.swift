@@ -79,10 +79,10 @@ struct Metrics {
 struct Workers {
     let asr: NativeASRSupervisor
     let llm: NativeLLMService
-    let config: SottoConfig
+    let config: MurmConfig
 
     init(asrModel: String? = nil, gguf: String? = nil) throws {
-        var cfg = SottoConfig()
+        var cfg = MurmConfig()
         if let asrModel { cfg.asrModelRepo = asrModel }
         if let gguf {
             let path = URL(fileURLWithPath: (gguf as NSString).expandingTildeInPath).path

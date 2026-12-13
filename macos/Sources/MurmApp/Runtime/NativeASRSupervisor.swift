@@ -16,7 +16,7 @@ actor NativeASRSupervisor {
         var wsRealtimeURL: URL { URL(string: "ws://\(host):\(port)/v1/realtime")! }
     }
 
-    private let config: SottoConfig
+    private let config: MurmConfig
     private let modelStore: HFModelStore
     private let session: URLSession
 
@@ -32,7 +32,7 @@ actor NativeASRSupervisor {
     // Updated synchronously right after `proc.run()` so `applicationWillTerminate` never misses a PID.
     private let livePID = OSAllocatedUnfairLock(initialState: Int32(0))
 
-    init(config: SottoConfig, modelStore: HFModelStore) {
+    init(config: MurmConfig, modelStore: HFModelStore) {
         self.config = config
         self.modelStore = modelStore
         let cfg = URLSessionConfiguration.ephemeral
@@ -132,9 +132,9 @@ actor NativeASRSupervisor {
 
         guard let binaryURL = config.resolveASRBinary() else {
             throw NSError(
-                domain: "SottoASR",
+                domain: "MurmASR",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "qwen3_asr_server binary not found inside Sotto.app or .runtime/bin."]
+                userInfo: [NSLocalizedDescriptionKey: "qwen3_asr_server binary not found inside Murm.app or .runtime/bin."]
             )
         }
 
@@ -195,7 +195,7 @@ actor NativeASRSupervisor {
             if error is CancellationError { throw error }
             let errTail = stderrBuffer.tail()
             throw NSError(
-                domain: "SottoASR",
+                domain: "MurmASR",
                 code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "qwen3_asr_server failed to start: \(error.localizedDescription)\(errTail.isEmpty ? "" : " (\(errTail))")"]
             )
@@ -219,7 +219,7 @@ actor NativeASRSupervisor {
             onStatus?("")
             let errTail = stderrBuffer.tail()
             throw NSError(
-                domain: "SottoASR",
+                domain: "MurmASR",
                 code: 3,
                 userInfo: [NSLocalizedDescriptionKey: "Unexpected qwen3_asr_server ready payload: \(readyLine) \(errTail)"]
             )
@@ -361,7 +361,7 @@ actor NativeASRSupervisor {
                         }
                         if mtype == "error" {
                             throw NSError(
-                                domain: "SottoASR",
+                                domain: "MurmASR",
                                 code: 4,
                                 userInfo: [NSLocalizedDescriptionKey: "Realtime session.update error: \(txt)"]
                             )
@@ -372,7 +372,7 @@ actor NativeASRSupervisor {
                     try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                     ws.cancel(with: .goingAway, reason: nil)
                     throw NSError(
-                        domain: "SottoASR",
+                        domain: "MurmASR",
                         code: -12,
                         userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for ASR realtime handshake."]
                     )
@@ -443,7 +443,7 @@ actor NativeASRSupervisor {
         guard status == 200 else {
             let errBody = String(data: data, encoding: .utf8) ?? ""
             throw NSError(
-                domain: "SottoASR",
+                domain: "MurmASR",
                 code: status,
                 userInfo: [NSLocalizedDescriptionKey: "ASR HTTP \(status): \(errBody)"]
             )
@@ -504,7 +504,7 @@ actor NativeASRSupervisor {
 }
 
 private final class FirstLineReaderState: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.sunstick.sotto.asr.handshake")
+    private let queue = DispatchQueue(label: "com.sunstick.murm.asr.handshake")
     private let handle: FileHandle
     private var buffer = Data()
     private var finished = false
@@ -527,7 +527,7 @@ private final class FirstLineReaderState: @unchecked Sendable {
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 self?.finish(with: .failure(NSError(
-                    domain: "SottoASR",
+                    domain: "MurmASR",
                     code: -10,
                     userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for qwen3_asr_server ready event."]
                 )))
@@ -550,7 +550,7 @@ private final class FirstLineReaderState: @unchecked Sendable {
             if chunk.isEmpty {
                 let partial = String(data: buffer, encoding: .utf8) ?? ""
                 finishLocked(with: .failure(NSError(
-                    domain: "SottoASR",
+                    domain: "MurmASR",
                     code: -11,
                     userInfo: [NSLocalizedDescriptionKey: "qwen3_asr_server exited before ready (\(partial))"]
                 )))

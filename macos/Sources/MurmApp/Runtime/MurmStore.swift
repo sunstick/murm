@@ -2,9 +2,9 @@ import Foundation
 import SQLite3
 
 /// Native SQLite3 persistence for personal dictionary, voice snippets, and dictation history.
-/// Schema is 100% compatible with the existing `~/.sotto/sotto.db`.
-final class SottoStore: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.sunstick.sotto.store")
+/// Schema is 100% compatible with the existing `~/.murm/murm.db`.
+final class MurmStore: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.sunstick.murm.store")
     private let dbURL: URL
     private var db: OpaquePointer?
     private var policy: RecordingPolicy
@@ -14,7 +14,7 @@ final class SottoStore: @unchecked Sendable {
 
     private static let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(dbURL: URL = SottoConfig.dbURL, config: SottoConfig = SottoConfig(),
+    init(dbURL: URL = MurmConfig.dbURL, config: MurmConfig = MurmConfig(),
          freeBytes: @escaping @Sendable (URL) -> Int64? = { url in
              let info = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey])
              return info?.volumeAvailableCapacity.map { Int64($0) }
@@ -33,7 +33,7 @@ final class SottoStore: @unchecked Sendable {
             if let db {
                 sqlite3_exec(db, "UPDATE history SET audio_status='Interrupted' WHERE audio_status='Pending' AND audio_path IS NULL", nil, nil, nil)
                 reconcileLocked(db)
-                do { try pruneLocked(db) } catch { NSLog("Sotto: recording cleanup failed") }
+                do { try pruneLocked(db) } catch { NSLog("Murm: recording cleanup failed") }
             }
         }
     }
@@ -102,7 +102,7 @@ final class SottoStore: @unchecked Sendable {
         sqlite3_finalize(columns)
         for spec in additions where !existing.contains(String(spec.prefix { $0 != " " })) {
             if sqlite3_exec(handle, "ALTER TABLE history ADD COLUMN \(spec)", nil, nil, nil) != SQLITE_OK {
-                NSLog("Sotto: history migration failed for %@", spec)
+                NSLog("Murm: history migration failed for %@", spec)
             }
         }
         sqlite3_exec(handle, "CREATE INDEX IF NOT EXISTS history_audio ON history(id) WHERE audio_path IS NOT NULL", nil, nil, nil)

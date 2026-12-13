@@ -28,7 +28,7 @@ actor NativeLLMService {
         var baseURL: URL { URL(string: "http://\(host):\(port)")! }
     }
 
-    private let config: SottoConfig
+    private let config: MurmConfig
     private let modelStore: HFModelStore
     private let localSession: URLSession
     private let remoteSession: URLSession
@@ -43,7 +43,7 @@ actor NativeLLMService {
     // Updated synchronously right after `proc.run()` so `applicationWillTerminate` never misses a PID.
     private let livePID = OSAllocatedUnfairLock(initialState: Int32(0))
 
-    init(config: SottoConfig, modelStore: HFModelStore) {
+    init(config: MurmConfig, modelStore: HFModelStore) {
         self.config = config
         self.modelStore = modelStore
 
@@ -160,9 +160,9 @@ actor NativeLLMService {
 
         guard let binaryURL = config.resolveLlamaBinary() else {
             throw NSError(
-                domain: "SottoLLM",
+                domain: "MurmLLM",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "llama-server binary not found inside Sotto.app or .runtime/bin."]
+                userInfo: [NSLocalizedDescriptionKey: "llama-server binary not found inside Murm.app or .runtime/bin."]
             )
         }
 
@@ -225,7 +225,7 @@ actor NativeLLMService {
                     cleanupExitedProcess()
                     onStatus?("")
                     throw NSError(
-                        domain: "SottoLLM",
+                        domain: "MurmLLM",
                         code: 2,
                         userInfo: [NSLocalizedDescriptionKey: "llama-server exited prematurely (code \(proc.terminationStatus))\(tail.isEmpty ? "" : ": \(tail)")"]
                     )
@@ -252,7 +252,7 @@ actor NativeLLMService {
             await forceKill()
             onStatus?("")
             throw NSError(
-                domain: "SottoLLM",
+                domain: "MurmLLM",
                 code: 3,
                 userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for llama-server /health.\(tail.isEmpty ? "" : " (\(tail))")"]
             )
@@ -428,7 +428,7 @@ actor NativeLLMService {
         } else {
             guard let ep = endpoint else {
                 throw NSError(
-                    domain: "SottoLLM",
+                    domain: "MurmLLM",
                     code: 4,
                     userInfo: [NSLocalizedDescriptionKey: "llama-server endpoint unavailable."]
                 )
@@ -457,7 +457,7 @@ actor NativeLLMService {
         guard status == 200 else {
             let errBody = String(data: data, encoding: .utf8) ?? ""
             throw NSError(
-                domain: "SottoLLM",
+                domain: "MurmLLM",
                 code: status,
                 userInfo: [NSLocalizedDescriptionKey: "LLM HTTP \(status): \(errBody.prefix(200))"]
             )
@@ -469,7 +469,7 @@ actor NativeLLMService {
               let message = first["message"] as? [String: Any]
         else {
             throw NSError(
-                domain: "SottoLLM",
+                domain: "MurmLLM",
                 code: 5,
                 userInfo: [NSLocalizedDescriptionKey: "Malformed LLM completion response."]
             )
@@ -523,7 +523,7 @@ actor NativeLLMService {
     }
 }
 
-#if SOTTO_BENCH
+#if MURM_BENCH
 extension NativeLLMService {
     // Inspect the actual reply before the app's fallback can mask empty output.
     func benchmark(_ messages: [Prompts.ChatMessage], limit: Int) async throws -> (String, LLMCleanupResult) {

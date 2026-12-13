@@ -5,17 +5,17 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>Sotto</string>
+    <string>Murm</string>
     <key>CFBundleExecutable</key>
-    <string>Sotto</string>
+    <string>Murm</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.sunstick.sotto</string>
+    <string>com.sunstick.murm</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Sotto</string>
+    <string>Murm</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -29,6 +29,6 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Sotto records your voice locally on Apple Silicon for private speech-to-text dictation.</string>
+    <string>Murm records your voice locally on Apple Silicon for private speech-to-text dictation.</string>
 </dict>
 </plist>
