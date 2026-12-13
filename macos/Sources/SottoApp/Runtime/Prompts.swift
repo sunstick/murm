@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Minimal-edit dictation prompts, style presets, command mode, ASR hotword filtering,
@@ -7,6 +8,22 @@ enum Prompts {
         let role: String
         let content: String
     }
+
+    // Fingerprint the actual templates and examples, without any user data.
+    static let snapshot: (version: String, json: String) = {
+        var templates: [String: [ChatMessage]] = [:]
+        for style in styleGuidance.keys {
+            templates[style] = buildCleanupMessages(rawText: "{raw}", terms: ["{terms}"],
+                                                     style: style, context: "{context}")
+        }
+        templates["command"] = buildCommandMessages(selectedText: "{selection}",
+                                                     instruction: "{instruction}", terms: ["{terms}"])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(templates)) ?? Data()
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return (hash, String(decoding: data, as: UTF8.self))
+    }()
 
     static let styleGuidance: [String: String] = [
         "default": "保持说话人原本的自然工作/日常口吻，做最小幅度编辑。",

@@ -632,6 +632,23 @@ final class AppController: ObservableObject {
 
     // MARK: - Dictionary & Snippets
 
+    private var recordingWindow: NSWindow?
+
+    func openRecordingWindow() {
+        onRequestClosePopover?()
+        if recordingWindow?.isVisible != true {
+            let host = NSHostingController(rootView: RecordingsView(store: engine.store))
+            let window = NSWindow(contentViewController: host)
+            window.title = "Sotto — Recordings & Storage"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            recordingWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        recordingWindow?.makeKeyAndOrderFront(nil)
+    }
+
     func openDictionaryWindow() {
         onRequestClosePopover?()
         dictionaryWindow.show()

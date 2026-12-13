@@ -7,10 +7,20 @@ final class SottoStore: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.sunstick.sotto.store")
     private let dbURL: URL
     private var db: OpaquePointer?
+    private var policy: RecordingPolicy
+    private let freeBytes: @Sendable (URL) -> Int64?
+    private static let appVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
+        + "+" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "local")
 
     private static let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(dbURL: URL = SottoConfig.dbURL) {
+    init(dbURL: URL = SottoConfig.dbURL, config: SottoConfig = SottoConfig(),
+         freeBytes: @escaping @Sendable (URL) -> Int64? = { url in
+             let info = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+             return info?.volumeAvailableCapacity.map { Int64($0) }
+         }) {
+        self.policy = config.recordings
+        self.freeBytes = freeBytes
         self.dbURL = dbURL
         try? FileManager.default.createDirectory(
             at: dbURL.deletingLastPathComponent(),
@@ -18,6 +28,13 @@ final class SottoStore: @unchecked Sendable {
         )
         queue.sync {
             openAndInitLocked()
+        }
+        queue.async { [self] in
+            if let db {
+                sqlite3_exec(db, "UPDATE history SET audio_status='Interrupted' WHERE audio_status='Pending' AND audio_path IS NULL", nil, nil, nil)
+                reconcileLocked(db)
+                do { try pruneLocked(db) } catch { NSLog("Sotto: recording cleanup failed") }
+            }
         }
     }
 
@@ -54,6 +71,9 @@ final class SottoStore: @unchecked Sendable {
             expansion TEXT NOT NULL,
             created_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS prompt_versions (
+            version TEXT PRIMARY KEY, templates_json TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             created_at REAL NOT NULL,
@@ -68,6 +88,24 @@ final class SottoStore: @unchecked Sendable {
         );
         """
         sqlite3_exec(handle, schema, nil, nil, nil)
+        let additions = [
+            "context TEXT DEFAULT ''", "style TEXT DEFAULT 'default'", "audio_path TEXT",
+            "dictionary_json TEXT DEFAULT '[]'", "suspected_retry INTEGER DEFAULT 0",
+            "audio_bytes INTEGER DEFAULT 0", "audio_status TEXT", "failure_stage TEXT",
+            "pre_snippet_text TEXT", "app_version TEXT", "prompt_version TEXT",
+        ]
+        var columns: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "PRAGMA table_info(history)", -1, &columns, nil) == SQLITE_OK,
+              let columns else { return }
+        var existing = Set<String>()
+        while sqlite3_step(columns) == SQLITE_ROW { existing.insert(columnText(columns, 1)) }
+        sqlite3_finalize(columns)
+        for spec in additions where !existing.contains(String(spec.prefix { $0 != " " })) {
+            if sqlite3_exec(handle, "ALTER TABLE history ADD COLUMN \(spec)", nil, nil, nil) != SQLITE_OK {
+                NSLog("Sotto: history migration failed for %@", spec)
+            }
+        }
+        sqlite3_exec(handle, "CREATE INDEX IF NOT EXISTS history_audio ON history(id) WHERE audio_path IS NOT NULL", nil, nil, nil)
     }
 
     // MARK: - Counts (O(1) for periodic telemetry)
@@ -247,7 +285,9 @@ final class SottoStore: @unchecked Sendable {
         cleanText: String,
         timings: [String: Any],
         asrModel: String,
-        llmModel: String?
+        llmModel: String?,
+        context: String, style: String, dictionary: [String],
+        wav: Data, preSnippetText: String?, failureStage: String? = nil
     ) -> Int {
         let timingsJSON: String = {
             if let data = try? JSONSerialization.data(withJSONObject: timings),
@@ -260,11 +300,21 @@ final class SottoStore: @unchecked Sendable {
 
         return queue.sync {
             guard let db else { return 0 }
+            let prompt = Prompts.snapshot
+            var insert: OpaquePointer?
+            if sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO prompt_versions VALUES (?, ?)", -1, &insert, nil) == SQLITE_OK {
+                sqlite3_bind_text(insert, 1, prompt.version, -1, Self.SQLITE_TRANSIENT)
+                sqlite3_bind_text(insert, 2, prompt.json, -1, Self.SQLITE_TRANSIENT)
+                sqlite3_step(insert)
+            }
+            sqlite3_finalize(insert)
             let sql = """
             INSERT INTO history (
                 created_at, source, mode, duration_s,
-                raw_text, clean_text, timings_json, asr_model, llm_model
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                raw_text, clean_text, timings_json, asr_model, llm_model,
+                context, style, dictionary_json, app_version, prompt_version,
+                pre_snippet_text, failure_stage, audio_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return 0 }
@@ -287,8 +337,251 @@ final class SottoStore: @unchecked Sendable {
             } else {
                 sqlite3_bind_null(stmt, 9)
             }
+            let terms = (try? JSONEncoder().encode(dictionary)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+            sqlite3_bind_text(stmt, 10, context, -1, Self.SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 11, style, -1, Self.SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 12, terms, -1, Self.SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 13, Self.appVersion, -1, Self.SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 14, prompt.version, -1, Self.SQLITE_TRANSIENT)
+            if let preSnippetText { sqlite3_bind_text(stmt, 15, preSnippetText, -1, Self.SQLITE_TRANSIENT) }
+            if let failureStage { sqlite3_bind_text(stmt, 16, failureStage, -1, Self.SQLITE_TRANSIENT) }
             guard sqlite3_step(stmt) == SQLITE_DONE else { return 0 }
-            return Int(sqlite3_last_insert_rowid(db))
+            let id = sqlite3_last_insert_rowid(db)
+            markRetryLocked(db, id: id, raw: rawText)
+            // Keep WAV I/O off the paste path. Serialize it with settings and cleanup.
+            queue.async { [self] in
+                if let db = self.db {
+                    saveAudioLocked(db, id: id, wav: wav)
+                }
+            }
+            return Int(id)
+        }
+    }
+
+    private func markRetryLocked(_ db: OpaquePointer, id: Int64, raw: String) {
+        var stmt: OpaquePointer?
+        let sql = "SELECT id, created_at, raw_text FROM history WHERE id < ? ORDER BY id DESC LIMIT 1"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, id)
+        guard sqlite3_step(stmt) == SQLITE_ROW,
+              (0...15).contains(Date().timeIntervalSince1970 - sqlite3_column_double(stmt, 1)) else { return }
+        func pairs(_ text: String) -> Set<String> {
+            let letters = text.lowercased().filter { $0.isLetter || $0.isNumber }
+            return Set(zip(letters, letters.dropFirst()).map { String([$0, $1]) })
+        }
+        let a = pairs(columnText(stmt, 2)), b = pairs(raw)
+        guard !a.isEmpty, 4 * a.intersection(b).count >= a.count + b.count else { return }
+        let previous = sqlite3_column_int64(stmt, 0)
+        sqlite3_exec(db, "UPDATE history SET suspected_retry=1 WHERE id=\(previous)", nil, nil, nil)
+    }
+
+    // MARK: - Recordings (all file and SQL operations run on the store queue)
+
+    private var home: URL { dbURL.deletingLastPathComponent() }
+    private var recordings: URL { home.appendingPathComponent("recordings") }
+
+    struct Recording: Identifiable, Sendable {
+        let id: Int64
+        let date: Date
+        let bytes: Int64
+        fileprivate let url: URL
+    }
+
+    struct StorageSnapshot: Sendable {
+        let policy: RecordingPolicy
+        let files: [Recording]
+        let archivedBytes: Int64
+        let available: Int64?
+        let lastStatus: String
+        var bytes: Int64 { files.reduce(0) { $0 + $1.bytes } }
+    }
+
+    func flushRecordings() { queue.sync {} }
+
+    func storageSnapshot() async -> StorageSnapshot {
+        await withCheckedContinuation { reply in
+            queue.async { [self] in
+                let archive = home.appendingPathComponent("mistakes/audio")
+                let files = (try? FileManager.default.contentsOfDirectory(
+                    at: archive, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+                let bytes = files.reduce(Int64(0)) { sum, url in
+                    sum + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                }
+                var status = "No recordings yet"
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                if let db, sqlite3_prepare_v2(db, "SELECT audio_status FROM history WHERE audio_status IS NOT NULL ORDER BY id DESC LIMIT 1",
+                                               -1, &stmt, nil) == SQLITE_OK, let stmt, sqlite3_step(stmt) == SQLITE_ROW {
+                    status = columnText(stmt, 0)
+                }
+                reply.resume(returning: StorageSnapshot(
+                    policy: policy, files: db.map { recordingsLocked($0) } ?? [],
+                    archivedBytes: bytes, available: freeBytes(home),
+                    lastStatus: db == nil ? "Database unavailable" : status))
+            }
+        }
+    }
+
+    func updateRecordingPolicy(_ next: RecordingPolicy) async throws {
+        try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                do {
+                    try next.save(to: home.appendingPathComponent("config.json"))
+                    policy = next
+                    if let db { try pruneLocked(db) }
+                    reply.resume()
+                } catch { reply.resume(throwing: error) }
+            }
+        }
+    }
+
+    /// Use the IDs shown at confirmation time, never a newly recorded file.
+    func deleteRecordings(ids: Set<Int64>) async throws {
+        try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                do {
+                    guard let db else { throw CocoaError(.fileReadUnknown) }
+                    for file in recordingsLocked(db) where ids.contains(file.id) {
+                        try removeLocked(db, file: file, status: "Deleted")
+                    }
+                    reply.resume()
+                } catch { reply.resume(throwing: error) }
+            }
+        }
+    }
+
+    private func recordingsLocked(_ db: OpaquePointer) -> [Recording] {
+        var stmt: OpaquePointer?
+        let sql = "SELECT id, created_at, audio_bytes, audio_path FROM history WHERE audio_path IS NOT NULL ORDER BY id DESC"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var files: [Recording] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            files.append(Recording(id: sqlite3_column_int64(stmt, 0),
+                                   date: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1)),
+                                   bytes: sqlite3_column_int64(stmt, 2),
+                                   url: URL(fileURLWithPath: columnText(stmt, 3))))
+        }
+        return files
+    }
+
+    @discardableResult
+    private func setAudioLocked(_ db: OpaquePointer, id: Int64, status: String,
+                                url: URL? = nil, size: Int64 = 0) -> Bool {
+        var stmt: OpaquePointer?
+        let sql = "UPDATE history SET audio_status=?, audio_path=?, audio_bytes=? WHERE id=?"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, status, -1, Self.SQLITE_TRANSIENT)
+        if let url { sqlite3_bind_text(stmt, 2, url.path, -1, Self.SQLITE_TRANSIENT) }
+        sqlite3_bind_int64(stmt, 3, size)
+        sqlite3_bind_int64(stmt, 4, id)
+        return sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1
+    }
+
+    private func reconcileLocked(_ db: OpaquePointer) {
+        for file in recordingsLocked(db) {
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: file.url.path)
+                if let bytes = attrs[.size] as? NSNumber, bytes.int64Value != file.bytes {
+                    setAudioLocked(db, id: file.id, status: "Saved", url: file.url, size: bytes.int64Value)
+                }
+            } catch CocoaError.fileReadNoSuchFile {
+                setAudioLocked(db, id: file.id, status: "File missing")
+            } catch { continue }
+        }
+    }
+
+    private func removeLocked(_ db: OpaquePointer, file: Recording, status: String) throws {
+        let url = file.url
+        let folder = url.deletingLastPathComponent()
+        guard url.lastPathComponent == "\(file.id).wav",
+              folder.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil,
+              folder.resolvingSymlinksInPath().path ==
+                  home.resolvingSymlinksInPath().appendingPathComponent("recordings").appendingPathComponent(folder.lastPathComponent).path,
+              (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true
+        else { throw CocoaError(.fileWriteNoPermission) }
+        do { try FileManager.default.removeItem(at: url) }
+        catch CocoaError.fileNoSuchFile { }
+        guard setAudioLocked(db, id: file.id, status: status) else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    private func pruneLocked(_ db: OpaquePointer, incoming: Int64 = 0) throws {
+        let cutoff = Date(timeIntervalSinceNow: -Double(policy.days) * 86400).timeIntervalSince1970
+        // Aggregate in SQLite instead of materializing months of URLs on every release.
+        let sql = """
+        SELECT count(*), coalesce(sum(audio_bytes), 0), min(created_at)
+        FROM history WHERE audio_path IS NOT NULL
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { throw CocoaError(.fileReadUnknown) }
+        var count = Int(sqlite3_column_int64(stmt, 0))
+        var bytes = sqlite3_column_int64(stmt, 1)
+        let oldest = sqlite3_column_double(stmt, 2)
+        sqlite3_reset(stmt)
+        let maxCount = (policy.maxFiles ?? Int.max) - (incoming > 0 ? 1 : 0)
+        let budget = policy.maxBytes - incoming
+        guard count > 0, oldest < cutoff || count > maxCount || bytes > budget else { return }
+
+        let files = recordingsLocked(db)
+        for file in files.reversed() where file.date.timeIntervalSince1970 < cutoff {
+            try removeLocked(db, file: file, status: "Expired")
+            count -= 1
+            bytes -= file.bytes
+        }
+        for file in files.reversed() where file.date.timeIntervalSince1970 >= cutoff {
+            if count <= maxCount && bytes <= budget { break }
+            try removeLocked(db, file: file, status: "Expired")
+            count -= 1
+            bytes -= file.bytes
+        }
+    }
+
+    private func saveAudioLocked(_ db: OpaquePointer, id: Int64, wav: Data) {
+        let size = Int64(wav.count)
+        let skip: String?
+        if !policy.enabled || policy.days == 0 || policy.maxFiles == 0 || policy.maxBytes == 0 {
+            skip = "Recording disabled"
+        } else if size > policy.maxBytes {
+            skip = "Recording exceeds storage limit"
+        } else if let free = freeBytes(home) {
+            skip = free - size < policy.reserveBytes ? "Skipped to protect free disk space" : nil
+        } else {
+            skip = "Cannot determine free disk space"
+        }
+        do {
+            try pruneLocked(db, incoming: skip == nil ? size : 0)
+        } catch {
+            setAudioLocked(db, id: id, status: "Recording cleanup failed")
+            return
+        }
+        if let skip {
+            setAudioLocked(db, id: id, status: skip)
+            return
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let folder = recordings.appendingPathComponent(formatter.string(from: Date()))
+        let file = folder.appendingPathComponent("\(id).wav")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            guard folder.resolvingSymlinksInPath().path ==
+                    home.resolvingSymlinksInPath().appendingPathComponent("recordings").appendingPathComponent(folder.lastPathComponent).path
+            else { throw CocoaError(.fileWriteNoPermission) }
+            try wav.write(to: file, options: .withoutOverwriting)
+            if !setAudioLocked(db, id: id, status: "Saved", url: file, size: size) {
+                try? FileManager.default.removeItem(at: file)
+                throw CocoaError(.fileWriteUnknown)
+            }
+        } catch {
+            setAudioLocked(db, id: id, status: "Could not save recording")
         }
     }
 
@@ -308,7 +601,7 @@ final class SottoStore: @unchecked Sendable {
         guard let db else { return [] }
         let sql = """
         SELECT id, created_at, source, mode, duration_s, raw_text, clean_text, timings_json
-        FROM history ORDER BY id DESC LIMIT ?
+        FROM history WHERE failure_stage IS NULL ORDER BY id DESC LIMIT ?
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }

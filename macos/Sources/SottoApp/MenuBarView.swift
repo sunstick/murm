@@ -550,6 +550,23 @@ struct MenuBarView: View {
             .buttonStyle(.plain)
             .onHover { hover.hoveredDictionaryRow = $0 }
             .padding(.top, 2)
+
+            Button(action: controller.openRecordingWindow) {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform").foregroundStyle(.secondary)
+                    Text("Recordings & Storage")
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .font(.system(size: 12))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
     }
 

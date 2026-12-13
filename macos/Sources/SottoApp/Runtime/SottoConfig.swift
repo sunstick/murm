@@ -22,6 +22,8 @@ struct SottoConfig: Sendable {
     var llmIdleUnloadS: Double = 600
     var asrIdleUnloadS: Double = 1200
 
+    var recordings = RecordingPolicy()
+
     var defaultMode: String = "clean"
     var sampleRate: Int = 16_000
     var channels: Int = 1
@@ -66,7 +68,12 @@ struct SottoConfig: Sendable {
         guard let data = try? Data(contentsOf: configURL),
               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else {
-            cfg.save()
+            if fm.fileExists(atPath: configURL.path) {
+                // Never silently override a recording opt-out in an unreadable file.
+                cfg.recordings.enabled = false
+            } else {
+                cfg.save()
+            }
             return cfg
         }
 
@@ -93,6 +100,7 @@ struct SottoConfig: Sendable {
         if let v = dict["asr_idle_unload_s"] as? Double { cfg.asrIdleUnloadS = v }
         else if let v = dict["asr_idle_unload_s"] as? Int { cfg.asrIdleUnloadS = Double(v) }
 
+        cfg.recordings = RecordingPolicy(dict)
         if let v = dict["default_mode"] as? String, !v.isEmpty { cfg.defaultMode = v }
         if let v = dict["sample_rate"] as? Int { cfg.sampleRate = v }
         if let v = dict["channels"] as? Int { cfg.channels = v }
@@ -112,6 +120,7 @@ struct SottoConfig: Sendable {
         {
             dict = parsed
         }
+        recordings.apply(to: &dict)
         dict["asr_model_repo"] = asrModelRepo
         dict["asr_cache_limit_mb"] = asrCacheLimitMB
         dict["asr_decode_interval_ms"] = asrDecodeIntervalMS
@@ -188,5 +197,46 @@ struct SottoConfig: Sendable {
             }
         }
         return nil
+    }
+}
+
+/// Decimal MB to match Finder. A missing legacy file limit means unlimited count.
+struct RecordingPolicy: Equatable, Sendable {
+    var enabled: Bool
+    var days: Int
+    var maxMB: Int
+    var reserveMB: Int
+    var maxFiles: Int?
+
+    init(_ json: [String: Any] = [:]) {
+        enabled = json["save_recent_audio"] as? Bool ?? true
+        days = max(0, json["recent_audio_retention_days"] as? Int ?? 180)
+        maxMB = max(0, json["recent_audio_max_mb"] as? Int ?? 2000)
+        reserveMB = max(0, json["recent_audio_min_free_mb"] as? Int ?? 2000)
+        maxFiles = (json["recent_audio_max_files"] as? Int).map { max(0, $0) }
+    }
+
+    var maxBytes: Int64 { Int64(min(maxMB, Int.max / 1_000_000)) * 1_000_000 }
+    var reserveBytes: Int64 { Int64(min(reserveMB, Int.max / 1_000_000)) * 1_000_000 }
+
+    func apply(to json: inout [String: Any]) {
+        json["save_recent_audio"] = enabled
+        json["recent_audio_retention_days"] = days
+        json["recent_audio_max_mb"] = maxMB
+        json["recent_audio_min_free_mb"] = reserveMB
+        json["recent_audio_max_files"] = maxFiles
+    }
+
+    func save(to url: URL) throws {
+        var json: [String: Any] = [:]
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard let existing = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+            else { throw CocoaError(.fileReadCorruptFile) }
+            json = existing
+        }
+        apply(to: &json)
+        var data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+        data.append(0x0a)
+        try data.write(to: url, options: .atomic)
     }
 }

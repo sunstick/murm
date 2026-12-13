@@ -38,10 +38,8 @@ echo "==> Building Sotto (Release, arm64)..."
 cd "$MACOS_DIR"
 swift build -c release --arch arm64
 
-BIN_PATH="$MACOS_DIR/.build/arm64-apple-macosx/release/Sotto"
-if [[ ! -x "$BIN_PATH" ]]; then
-  BIN_PATH="$(swift build -c release --arch arm64 --show-bin-path)/Sotto"
-fi
+# SwiftPM can leave older products in the legacy architecture-specific directory.
+BIN_PATH="$(swift build -c release --arch arm64 --show-bin-path)/Sotto"
 test -x "$BIN_PATH" || { echo "Built binary not found at $BIN_PATH" >&2; exit 1; }
 
 echo "==> Assembling Python-free $APP_BUNDLE ..."
