@@ -14,6 +14,33 @@ bash bench/run.sh llm --with-asr --gguf /absolute/path/to/candidate.gguf
 - Stage 2 uses 19 cleanup cases and four commands. Rule checks flag likely problems and can miss changes of meaning. Use `--with-asr` to keep the recognizer resident.
 - Add `--limit 1` for a smoke test. Repeat runs before using timings to decide on a model. Memory snapshots can miss transient peaks. See the [historical comparison](results/native-2026-12-12.md).
 
+## Stage 1 hotword experiments
+
+```sh
+bash bench/run.sh hotwords
+bash bench/run.sh hotwords --personal
+bash bench/run.sh hotwords --personal --rates
+bash bench/run.sh hotwords --personal --live
+```
+
+These are local experiments with the default Qwen3-ASR-1.7B model. They leave app settings unchanged. The default list contains 23 public terms. With `--personal`, only dictionary terms are read from SQLite in read-only mode, using the app's sort order. Use the first 24 nonempty terms for the unfiltered variants. The report omits dictionary contents and transcripts. Audio comes from synthetic fixtures, never personal history.
+
+The file suite reuses the same PCM for all four variants and rotates their decoding order. Eight new cases cover Python, a genuine Chinese use of 拍档, everyday Chinese and English. They run alongside the 12 original speech fixtures.
+
+| Variant | Input to Stage 1 |
+|---|---|
+| A | App baseline, which excludes ASCII-only terms on 1.7B |
+| B | Full list after 常用词 |
+| C | Full list embedded in a Chinese sentence about possible proper nouns |
+| D | B plus an instruction to preserve languages and avoid translation |
+| E | C with a language hint inferred from the unprompted live preview, falling back to A when uncertain |
+
+`--live` compares A and E using paced audio, including short full decodes and longer session reuse. E uses macOS language recognition on the non-ASCII letters in mixed previews or on the full ASCII preview for English. It is experimental. A partial preview can misidentify the language. Compare release latency within this run separately from file decode time.
+
+`--rates` repeats the same synthetic question about installing Python dependencies at eight speaking rates. It compares no hint, a single known target word, B and C with the known language set to Chinese. The single-word and known-language conditions use information supplied by the test designer. Success there does not establish automatic selection quality.
+
+Each cell gives expected-term hits and mixed error rate (MER). The summary also counts Python occurrences including repeats and extra insertions. A language flag marks an empty result, loss of more than half the expected Han characters, or Han characters in an English-only result. Review flags separately before attributing them to translation. Timing includes server requests and excludes synthesis. Run without competing inference workloads before drawing performance conclusions.
+
 ## Tests
 
 `bash tests/run.sh` checks cancellation, SQLite migration, retention, pipeline behavior and metrics. `bash tests/run_notebook_session.sh` additionally requires ffmpeg, the default models and native servers. It synthesizes a temporary recording and tests actual dictation and failure handling in an isolated home.

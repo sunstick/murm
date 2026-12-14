@@ -1,0 +1,223 @@
+{
+  "glossary": [
+    { "term": "Python", "domain": "编程语言", "mishearings": ["拍档", "派上"] },
+    { "term": "Golang", "domain": "编程语言", "mishearings": ["够烂", "狗狼"] },
+    { "term": "Claude Code", "domain": "AI 编程工具", "mishearings": ["Color Code", "Cloud Code"] },
+    { "term": "Claude", "domain": "AI 模型", "mishearings": ["Cloud", "Claud", "克劳德"] },
+    { "term": "Qwen", "domain": "大模型", "mishearings": ["coin", "Quen", "Qun"] },
+    { "term": "LLM", "domain": "大语言模型", "mishearings": ["LM"] },
+    { "term": "PR", "domain": "Git Pull Request", "mishearings": ["PER"] },
+    { "term": "context window", "domain": "模型上下文窗口", "mishearings": ["Contacts Window"] },
+    { "term": "Kubernetes", "domain": "容器编排", "mishearings": ["coober netties"] },
+    { "term": "Murm", "domain": "语音输入应用", "mishearings": ["Merm", "so toe"] },
+    { "term": "LangChain", "domain": "AI 应用开发框架" },
+    { "term": "Antigravity", "domain": "AI 编程工具" },
+    { "term": "cherry-pick", "domain": "Git 操作" },
+    { "term": "hotfix", "domain": "紧急修复" },
+    { "term": "code review", "domain": "代码审查" },
+    { "term": "Reranker", "domain": "检索重排模型" },
+    { "term": "sglang-omni", "domain": "推理框架" },
+    { "term": "MLX", "domain": "苹果机器学习框架" },
+    { "term": "Apple Silicon" },
+    { "term": "README" }
+  ],
+  "recovery_cases": [
+    {
+      "id": "unseen_python_paisen",
+      "raw": "这个数据分析脚本是用派森写的，跑起来有点慢。",
+      "must": ["Python"],
+      "must_not": ["派森"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_python_pyton",
+      "raw": "We need to upgrade Pyton to 3.12 before running the test suite.",
+      "must": ["Python"],
+      "must_not": ["Pyton"],
+      "lang": "en"
+    },
+    {
+      "id": "unseen_golang_goulang",
+      "raw": "微服务网关那一层我们准备用勾朗重写。",
+      "must": ["Golang"],
+      "must_not": ["勾朗"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_claude_code_clock",
+      "raw": "我让 Clock Code 帮我把这几个单元测试补全了。",
+      "must": ["Claude Code"],
+      "must_not": ["Clock Code"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_claude_code_clod",
+      "raw": "Try opening Clod Code inside this repo to trace the bug.",
+      "must": ["Claude Code"],
+      "must_not": ["Clod Code"],
+      "lang": "en"
+    },
+    {
+      "id": "unseen_claude_klod",
+      "raw": "这次写架构文档我觉得 Klod 的总结比之前清晰。",
+      "must": ["Claude"],
+      "must_not": ["Klod"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_qwen_kwen",
+      "raw": "本地语音后处理我们现在默认跑 Kwen 四 B。",
+      "must": ["Qwen"],
+      "must_not": ["Kwen"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_qwen_quinn",
+      "raw": "Have you benchmarked Quinn 4B on a sixteen gigabyte MacBook?",
+      "must": ["Qwen"],
+      "must_not": ["Quinn"],
+      "lang": "en"
+    },
+    {
+      "id": "unseen_langchain_long",
+      "raw": "之前那个 RAG 原型是用 Long Chain 拼出来的。",
+      "must": ["LangChain"],
+      "must_not": ["Long Chain"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_antigravity_space",
+      "raw": "你在 Anti Gravity 里面直接帮我看一下 git diff 吧。",
+      "must": ["Antigravity"],
+      "must_not": ["Anti Gravity"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_k8s_kuber",
+      "raw": "生产环境的集群跑在 Kuber Netis 上，扩容挺方便的。",
+      "must": ["Kubernetes"],
+      "must_not": ["Kuber Netis"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_reranker_space",
+      "raw": "召回之后加了一个 Re Ranker，效果好不少。",
+      "must": ["Reranker"],
+      "must_not": ["Re Ranker"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_context_win",
+      "raw": "长对话很容易把模型的 content window 撑爆。",
+      "must_ci": ["context window"],
+      "must_not": ["content window"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_sglang_sgl",
+      "raw": "我们准备把推理后端切到 SG Lang Omni 上测一下。",
+      "must": ["sglang-omni"],
+      "must_not": ["SG Lang Omni"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_cherry_pick_cap",
+      "raw": "我刚才把那条 commit 给 Cherry Pick 过来了。",
+      "must": ["cherry-pick"],
+      "must_not": ["Cherry Pick"],
+      "lang": "zh"
+    },
+    {
+      "id": "unseen_murm_marm",
+      "context": "Terminal — murm",
+      "raw": "刚才 Marm 录音松键之后反应稍微慢了半秒。",
+      "must": ["Murm"],
+      "must_not": ["Marm"],
+      "lang": "zh"
+    }
+  ],
+  "guardrail_cases": [
+    {
+      "id": "ug_en_deploy",
+      "raw": "We are deploying the revised pricing page next Monday after legal approves it.",
+      "must_ci": ["deploying", "pricing", "Monday"],
+      "lang": "en"
+    },
+    {
+      "id": "ug_en_invoice",
+      "raw": "Please double check the invoice before sending it out.",
+      "must_ci": ["double check", "invoice"],
+      "lang": "en"
+    },
+    {
+      "id": "ug_en_quinn_person",
+      "raw": "Quinn is bringing snacks to the team lunch on Friday.",
+      "must": ["Quinn"],
+      "must_not": ["Qwen"],
+      "lang": "en"
+    },
+    {
+      "id": "ug_en_clock_code",
+      "raw": "The alarm clock code is printed on the back of the manual.",
+      "must_ci": ["clock code"],
+      "must_not": ["Claude Code", "Claude"],
+      "lang": "en"
+    },
+    {
+      "id": "ug_zh_clock",
+      "raw": "墙上那个挂钟的 clock 走慢了五分钟。",
+      "must_ci": ["clock"],
+      "must_not": ["Claude"],
+      "lang": "zh"
+    },
+    {
+      "id": "ug_zh_long_chain",
+      "raw": "她脖子上戴了一条很细的 long chain，挺好看的。",
+      "must_ci": ["long chain"],
+      "must_not": ["LangChain"],
+      "lang": "zh"
+    },
+    {
+      "id": "ug_zh_gravity",
+      "raw": "宇航员在太空舱里体验了失重和 gravity 变化。",
+      "must_ci": ["gravity"],
+      "must_not": ["Antigravity"],
+      "lang": "zh"
+    },
+    {
+      "id": "ug_zh_partner2",
+      "raw": "他们俩是多年的黄金拍档，配合特别默契。",
+      "must": ["拍档"],
+      "must_not": ["Python"],
+      "lang": "zh"
+    },
+    {
+      "id": "ug_zh_coin2",
+      "raw": "我在抽屉里翻出几枚以前旅游留下的纪念 coin。",
+      "must_ci": ["coin"],
+      "must_not": ["Qwen"],
+      "lang": "zh"
+    },
+    {
+      "id": "ug_zh_color2",
+      "raw": "帮我查一下这个按钮背景色的 hex color code。",
+      "must_ci": ["color code"],
+      "must_not": ["Claude Code", "Claude"],
+      "lang": "zh"
+    },
+    {
+      "id": "ug_zh_per2",
+      "raw": "这个接口的限流阈值设成了 100 requests per second。",
+      "must_ci": ["per second"],
+      "must_not": ["PR"],
+      "lang": "zh"
+    },
+    {
+      "id": "ug_zh_plain",
+      "raw": "周末天气不错，打算去公园慢跑五公里。",
+      "must": ["慢跑", "五公里"],
+      "must_not": ["Python", "Qwen", "Claude"],
+      "lang": "zh"
+    }
+  ]
+}

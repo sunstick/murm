@@ -12,8 +12,10 @@ enum Runner {
 
     static func run() async throws {
         let args = Array(CommandLine.arguments.dropFirst())
-        guard let action = args.first else { throw BenchError("Choose asr, llm or refine. See bench/README.md.") }
+        guard let action = args.first else { throw BenchError("Choose asr, llm, hotwords, glossary or refine. See bench/README.md.") }
         if action == "refine" { return try await Refine.run(Array(args.dropFirst())) }
+        if action == "hotwords" { return try await Hotwords.run(Array(args.dropFirst())) }
+        if action == "glossary" { return try await GlossaryBench.run(Array(args.dropFirst())) }
         var asr: String?, gguf: String?, count = Int.max, live = true, together = false
         var options = args.dropFirst().makeIterator()
         while let key = options.next() {

@@ -1,0 +1,238 @@
+{
+  "glossary": [
+    { "term": "Python", "domain": "编程语言", "mishearings": ["拍档", "派上"] },
+    { "term": "Golang", "domain": "编程语言", "mishearings": ["够烂", "狗狼"] },
+    { "term": "Claude Code", "domain": "AI 编程工具", "mishearings": ["Color Code", "Cloud Code"] },
+    { "term": "Claude", "domain": "AI 模型", "mishearings": ["Cloud", "Claud", "克劳德"] },
+    { "term": "Qwen", "domain": "大模型", "mishearings": ["coin", "Quen", "Qun"] },
+    { "term": "LLM", "domain": "大语言模型", "mishearings": ["LM"] },
+    { "term": "PR", "domain": "Git Pull Request", "mishearings": ["PER"] },
+    { "term": "context window", "domain": "模型上下文窗口", "mishearings": ["Contacts Window"] },
+    { "term": "Kubernetes", "domain": "容器编排", "mishearings": ["coober netties"] },
+    { "term": "Murm", "domain": "语音输入应用", "mishearings": ["Merm", "so toe"] },
+    { "term": "LangChain" },
+    { "term": "Antigravity" },
+    { "term": "cherry-pick" },
+    { "term": "hotfix" },
+    { "term": "code review" },
+    { "term": "Reranker" },
+    { "term": "sglang-omni" },
+    { "term": "MLX" },
+    { "term": "Apple Silicon" },
+    { "term": "README" }
+  ],
+  "recovery_cases": [
+    {
+      "id": "rec_python_install",
+      "raw": "安装的时候要装拍档的依赖吗？",
+      "must": ["Python"],
+      "must_not": ["拍档"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_python_script",
+      "raw": "帮我把这个派上脚本改成多线程的。",
+      "must": ["Python"],
+      "must_not": ["派上"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_golang_backend",
+      "raw": "后端服务我们是用够烂写的，并发性能比较好。",
+      "must": ["Golang"],
+      "must_not": ["够烂"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_claude_code_cli",
+      "raw": "我在终端里用 Color Code 帮我重构了这个模块。",
+      "must": ["Claude Code"],
+      "must_not": ["Color Code"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_claude_code_en",
+      "raw": "Can we run Cloud Code on this repository to fix the failing tests?",
+      "must": ["Claude Code"],
+      "must_not": ["Cloud Code"],
+      "lang": "en"
+    },
+    {
+      "id": "rec_claude_model",
+      "raw": "这批评测我们同时对比了 Cloud 和 GPT 的表现。",
+      "must": ["Claude"],
+      "must_not": ["Cloud"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_claude_zh",
+      "raw": "刚才克劳德生成的那个正则表达式有点问题。",
+      "must": ["Claude"],
+      "must_not": ["克劳德"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_qwen_coin",
+      "raw": "本地清洗这一步我们跑的是 coin 四 B 的量化模型。",
+      "must": ["Qwen"],
+      "must_not": ["coin"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_qwen_en",
+      "raw": "We tested Quen 4B locally on Apple Silicon with good latency.",
+      "must": ["Qwen", "Apple Silicon"],
+      "must_not": ["Quen"],
+      "lang": "en"
+    },
+    {
+      "id": "rec_llm_lm",
+      "raw": "现在的本地 LM 推理速度已经可以接受了。",
+      "must": ["LLM"],
+      "must_not": [" LM "],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_pr_per",
+      "raw": "这个 PER 已经通过 CI 了，你帮我看一眼就能合。",
+      "must": ["PR"],
+      "must_not": ["PER"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_context_window",
+      "raw": "如果把整本词典塞进去，会不会占太多 Contacts Window？",
+      "must_ci": ["context window"],
+      "must_not": ["Contacts Window"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_langchain",
+      "raw": "这个 agent 工作流之前是用 lang chain 搭的。",
+      "must": ["LangChain"],
+      "must_not": ["lang chain"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_antigravity",
+      "raw": "我在 anti gravity 里跑了一下最新的 benchmark。",
+      "must": ["Antigravity"],
+      "must_not": ["anti gravity"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_cherry_pick",
+      "raw": "把那个修复补丁 cherry pick 到发布分支上吧。",
+      "must": ["cherry-pick"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_hotfix_codereview",
+      "raw": "这个 hot fix 比较急，先做个 co review 就上线。",
+      "must": ["hotfix", "code review"],
+      "must_not": ["co review"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_reranker_k8s",
+      "raw": "检索链路里加了一个 ree ranker，部署在 coober netties 集群上。",
+      "must": ["Reranker", "Kubernetes"],
+      "must_not": ["coober netties"],
+      "lang": "zh"
+    },
+    {
+      "id": "rec_murm_ctx",
+      "context": "Xcode — Murm.xcodeproj",
+      "raw": "我们给 Merm 加一个本地词典测试脚本。",
+      "must": ["Murm"],
+      "must_not": ["Merm"],
+      "lang": "zh"
+    }
+  ],
+  "guardrail_cases": [
+    {
+      "id": "guard_partner",
+      "raw": "他是我的老拍档，我们一起合作了很多年。",
+      "must": ["拍档"],
+      "must_not": ["Python"],
+      "lang": "zh"
+    },
+    {
+      "id": "guard_color_code_zh",
+      "raw": "设计师把这份 UI 的 color code 发到群里了，主色调是深蓝。",
+      "must_ci": ["color code"],
+      "must_not": ["Claude Code", "Claude"],
+      "lang": "zh"
+    },
+    {
+      "id": "guard_color_code_en",
+      "raw": "Please check the hex color code in the brand guidelines before exporting.",
+      "must_ci": ["color code"],
+      "must_not": ["Claude Code", "Claude"],
+      "lang": "en"
+    },
+    {
+      "id": "guard_coin_zh",
+      "raw": "我包里还剩几枚 coin，待会儿拿去投自动售货机。",
+      "must_ci": ["coin"],
+      "must_not": ["Qwen"],
+      "lang": "zh"
+    },
+    {
+      "id": "guard_coin_en",
+      "raw": "Let's flip a coin to decide who goes first.",
+      "must_ci": ["coin"],
+      "must_not": ["Qwen"],
+      "lang": "en"
+    },
+    {
+      "id": "guard_cloud_zh",
+      "raw": "今天天上的 cloud 特别厚，感觉马上要下雨了。",
+      "must_ci": ["cloud"],
+      "must_not": ["Claude"],
+      "lang": "zh"
+    },
+    {
+      "id": "guard_icloud_en",
+      "raw": "Make sure your photos are backed up to iCloud before resetting the phone.",
+      "must": ["iCloud"],
+      "must_not": ["Claude"],
+      "lang": "en"
+    },
+    {
+      "id": "guard_goulan",
+      "raw": "这部电影的剧情真的够烂的，看到一半我就走了。",
+      "must": ["够烂"],
+      "must_not": ["Golang"],
+      "lang": "zh"
+    },
+    {
+      "id": "guard_per_user",
+      "raw": "这个套餐每个月只要五美元 per user，挺划算的。",
+      "must_ci": ["per user"],
+      "must_not": ["PR"],
+      "lang": "zh"
+    },
+    {
+      "id": "guard_contacts",
+      "raw": "帮我打开 Mac 上的 Contacts 查一下他的电话号码。",
+      "must": ["Contacts"],
+      "must_not": ["context window", "Context Window"],
+      "lang": "zh"
+    },
+    {
+      "id": "guard_cherry",
+      "raw": "下午去超市买了一盒 cherry，洗干净放冰箱里了。",
+      "must_ci": ["cherry"],
+      "must_not": ["cherry-pick"],
+      "lang": "zh"
+    },
+    {
+      "id": "guard_en_launching",
+      "raw": "We are launching the new onboarding flow next Tuesday after QA signs off.",
+      "must_ci": ["launching", "onboarding", "Tuesday"],
+      "must_not": ["发布", "上线"],
+      "lang": "en"
+    }
+  ]
+}

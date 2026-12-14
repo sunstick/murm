@@ -36,20 +36,36 @@ struct Speech: Decodable {
     let clips: [Clip]
     let en_hotwords: [String]
 
-    func stream(_ pcm: Data, _ workers: Workers, prompt: String) async throws -> [String] {
-        let (ws, session) = try await workers.asr.openRealtime(finalPrompt: prompt, language: nil)
+    private actor Preview {
+        var segments = [Int: String]()
+        var first: Double?
+
+        func record(_ id: Int, _ text: String, _ time: Double) {
+            if first == nil { first = time }
+            segments[id] = text
+        }
+
+        var text: String { segments.keys.sorted().compactMap { segments[$0] }.joined() }
+    }
+
+    struct Release {
+        let first: Double?, short: Bool, ms: Double, text: String, language: String?
+    }
+
+    func stream(_ pcm: Data, _ workers: Workers, hotwords: Hotwords.LivePrompt) async throws -> Release {
+        let (ws, session) = try await workers.asr.openRealtime(finalPrompt: hotwords.prefill, language: nil)
         let start = Date()
-        let preview = Task<Double?, Never> {
+        let preview = Preview()
+        let relay = Task {
             while let message = try? await ws.receive() {
                 if case .string(let line) = message,
                    let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                   obj["type"] as? String == "transcription.segment" {
-                    return milliseconds(start)
+                   obj["type"] as? String == "transcription.segment", let text = obj["text"] as? String {
+                    await preview.record(obj["segment_id"] as? Int ?? 0, text, milliseconds(start))
                 }
             }
-            return nil
         }
-        defer { preview.cancel(); ws.cancel(with: .normalClosure, reason: nil) }
+        defer { relay.cancel(); ws.cancel(with: .normalClosure, reason: nil) }
         for offset in stride(from: 0, to: pcm.count, by: 3200) {
             let end = min(pcm.count, offset + 3200)
             let delay = Double(end) / 32000 - Date().timeIntervalSince(start)
@@ -57,12 +73,12 @@ struct Speech: Decodable {
             try await NativeASRSupervisor.sendPCM16Chunk(ws: ws, pcmBytes: pcm.subdata(in: offset..<end))
         }
         let short = Double(pcm.count) / 32000 <= workers.config.asrShortUtteranceFullDecodeS
+        let hint = hotwords.resolve(preview: await preview.text)
+        let first = await preview.first
         let release = try await workers.asr.transcribeWAV(wavBytes: NativeASRSupervisor.pcm16ToWAV(pcm),
-            prompt: prompt, realtimeSession: short ? nil : session, guessAutoLanguage: true)
-        ws.cancel(with: .normalClosure, reason: nil)
-        let first = await preview.value
-        guard let first, !release.text.isEmpty else { throw BenchError("Missing preview or release transcript") }
-        return [number(first), short ? "full" : "session", number(release.ms), release.text]
+            prompt: hint.prompt, language: hint.language, realtimeSession: short ? nil : session, guessAutoLanguage: true)
+        guard !release.text.isEmpty else { throw BenchError("Missing release transcript") }
+        return Release(first: first, short: short, ms: release.ms, text: release.text, language: hint.language)
     }
 
     func run(_ workers: Workers, count: Int, streaming: Bool) async throws {
@@ -86,8 +102,12 @@ struct Speech: Decodable {
             cer.add(Metrics.chars(clip.spoken), Metrics.chars(a.text))
             mer.add(Metrics.tokens(clip.spoken), Metrics.tokens(a.text))
             if clip.voice == "Samantha" { wer.add(Metrics.tokens(clip.spoken), Metrics.tokens(a.text)) }
-            let live = streaming && [0,1,2,10,11].contains(index)
-                ? try await stream(pcm, workers, prompt: prompt) : ["—","—","—","—"]
+            var live = ["—","—","—","—"]
+            if streaming && [0,1,2,10,11].contains(index) {
+                let r = try await stream(pcm, workers, hotwords: .init(automatic: prompt, prefill: prompt))
+                guard let first = r.first else { throw BenchError("Missing preview") }
+                live = [number(first), r.short ? "full" : "session", number(r.ms), r.text]
+            }
             table([clip.id, "\(matched)/\(clip.terms.count)", number(a.ms), a.text, b.text] + live)
             let memory = await workers.asr.status().memory
             footprint = max(footprint, memory.footprint_mb ?? 0)

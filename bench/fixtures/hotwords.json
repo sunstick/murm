@@ -1,0 +1,10 @@
+[
+  {"id":"install","voice":"Tingting","rate":220,"spoken":"安装的时候要装 Python 的依赖吗？","terms":["Python"]},
+  {"id":"files","voice":"Tingting","rate":195,"spoken":"代码里面有很多 Python 文件，我们不是不用 Python 吗？","terms":["Python"]},
+  {"id":"swift","voice":"Tingting","rate":195,"spoken":"把这个 Python 脚本改成 Swift。","terms":["Python","Swift"]},
+  {"id":"runtime","voice":"Tingting","rate":205,"spoken":"这个版本还依赖 Python 吗？","terms":["Python"]},
+  {"id":"version","voice":"Tingting","rate":180,"spoken":"可以用 Python 三点十二来跑测试吗？","terms":["Python"]},
+  {"id":"partner","voice":"Tingting","rate":195,"spoken":"他是我的老拍档，我们合作了很多年。","terms":["拍档"]},
+  {"id":"plain","voice":"Tingting","rate":210,"spoken":"明天下午去楼下取快递，记得带上钥匙。","terms":["快递","钥匙"]},
+  {"id":"english","voice":"Samantha","rate":190,"spoken":"Does this app require Python or can I install it without a package manager?","terms":["Python"]}
+]
