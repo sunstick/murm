@@ -320,6 +320,12 @@ final class AppController: ObservableObject {
         }
     }
 
+    func unloadASR() async {
+        guard !isDictating else { return }
+        await engine.unload(target: "asr")
+        await refreshStatus()
+    }
+
     func unloadLLM() async {
         guard !isDictating else { return }
         await engine.unload(target: "llm")

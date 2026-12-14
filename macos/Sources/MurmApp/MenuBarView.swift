@@ -318,9 +318,15 @@ struct MenuBarView: View {
     private var daemonControlsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let st = controller.daemonStatus {
+                let anyLocalWarm = (st.asr.state == "warm" && st.asr.pid != nil)
+                    || (st.llm.state == "warm" && st.llm.pid != nil)
                 VStack(alignment: .leading, spacing: 4) {
-                    workerRow(title: "ASR", worker: st.asr)
-                    workerRow(title: "LLM", worker: st.llm)
+                    workerRow(title: "ASR", worker: st.asr, reserveUnloadSlot: anyLocalWarm) {
+                        Task { await controller.unloadASR() }
+                    }
+                    workerRow(title: "LLM", worker: st.llm, reserveUnloadSlot: anyLocalWarm) {
+                        Task { await controller.unloadLLM() }
+                    }
                 }
                 .font(.system(size: 11.5))
             }
@@ -328,7 +334,6 @@ struct MenuBarView: View {
             HStack(spacing: 8) {
                 let asrWarm = controller.daemonStatus?.asr.state == "warm"
                 let llmWarm = controller.daemonStatus?.llm.state == "warm"
-                let anyLocalWarm = (controller.daemonStatus?.asr.pid != nil) || (controller.daemonStatus?.llm.pid != nil)
                 let needsWarm = !asrWarm || (controller.mode == .clean && !llmWarm)
                 if controller.isStartingDaemon {
                     HStack(spacing: 6) {
@@ -363,24 +368,6 @@ struct MenuBarView: View {
                         .disabled(controller.isDictating)
                         .help("Pre-load models into memory for instant dictation")
                     }
-
-                    if llmWarm && controller.daemonStatus?.llm.pid != nil {
-                        Button("Unload LLM") {
-                            Task { await controller.unloadLLM() }
-                        }
-                        .controlSize(.small)
-                        .disabled(controller.isDictating)
-                        .help("Free Stage-2 LLM RAM while keeping ASR warm")
-                    }
-
-                    if anyLocalWarm {
-                        Button("Unload") {
-                            Task { await controller.stopDaemon() }
-                        }
-                        .controlSize(.small)
-                        .disabled(controller.isDictating)
-                        .help("Unload all local models from memory")
-                    }
                 }
             }
 
@@ -403,8 +390,14 @@ struct MenuBarView: View {
         return false
     }
 
-    private func workerRow(title: String, worker: WorkerStatus) -> some View {
+    private func workerRow(
+        title: String,
+        worker: WorkerStatus,
+        reserveUnloadSlot: Bool,
+        onUnload: @escaping () -> Void
+    ) -> some View {
         let isWarm = worker.state == "warm"
+        let canUnload = isWarm && worker.pid != nil
         return HStack(spacing: 6) {
             Circle()
                 .fill(isWarm ? Color.green : Color.secondary.opacity(0.4))
@@ -429,6 +422,22 @@ struct MenuBarView: View {
                 Text("cold")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
+            }
+            if canUnload {
+                Button(action: onUnload) {
+                    Image(systemName: "eject.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.isDictating)
+                .opacity(controller.isDictating ? 0.35 : 1.0)
+                .help("Unload \(title) from memory")
+            } else if reserveUnloadSlot {
+                Color.clear
+                    .frame(width: 16, height: 16)
             }
         }
         .help("\(title): \(worker.model) (\(worker.state))")
