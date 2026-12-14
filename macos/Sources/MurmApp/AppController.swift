@@ -338,12 +338,6 @@ final class AppController: ObservableObject {
         await refreshStatus()
     }
 
-    func stopDaemon() async {
-        guard !isDictating else { return }
-        await engine.unload(target: "all")
-        await refreshStatus()
-    }
-
     // MARK: - Updates
 
     func checkForUpdates() async {
