@@ -441,6 +441,7 @@ struct MenuBarView: View {
             .replacingOccurrences(of: "-Instruct-2507-Q4_K_M", with: "")
             .replacingOccurrences(of: "-Instruct-2507-4bit", with: "")
             .replacingOccurrences(of: "-Instruct-4bit", with: "")
+            .replacingOccurrences(of: "-it-Q4_K_M", with: "")
             .replacingOccurrences(of: "-Q4_K_M", with: "")
             .replacingOccurrences(of: "-4bit", with: "")
             .replacingOccurrences(of: "-6bit", with: "")
@@ -480,6 +481,33 @@ struct MenuBarView: View {
                 .labelsHidden()
                 .frame(width: 175)
                 .controlSize(.small)
+            }
+
+            HStack {
+                Text("LLM Model")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if controller.usesCustomLLMConfig {
+                    Text(controller.customLLMDisplayName)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(width: 175, alignment: .trailing)
+                        .help("Configured in ~/.murm/config.json")
+                } else {
+                    Picker("", selection: $controller.llmModelChoice) {
+                        ForEach(LLMModelOption.allCases) { option in
+                            Text(option.label).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 175)
+                    .controlSize(.small)
+                    .disabled(controller.isDictating)
+                    .help("Used in Clean & Command modes; downloaded on first use")
+                }
             }
 
             HStack {

@@ -6,6 +6,15 @@ enum RuntimeChecks {
         let terms = ["MLX", "Murm", "飞书"]
         let prompt = Prompts.buildASRHotwordPrompt(terms: terms, modelRepo: MurmConfig().asrModelRepo)
         precondition(prompt.contains("飞书") && !prompt.contains("MLX"))
+        let plainSection = Prompts.formatGlossarySection(terms: ["MLX", "Murm"])
+        precondition(plainSection.contains("MLX, Murm") && !plainSection.contains("带备注词条"))
+        let notedSection = Prompts.formatGlossarySection(terms: ["MLX", "Qwen (大模型；常误听 coin)"])
+        precondition(notedSection.contains("MLX, Qwen") && notedSection.contains("- Qwen：大模型；常误听 coin"))
+        let defaults = MurmConfig()
+        precondition(defaults.defaultMode == "raw")
+        precondition(LLMModelOption.matching(file: defaults.llmGGUFFile) == .gemma4E4B)
+        precondition(LLMModelOption.matching(file: "/tmp/Qwen3-4B-Instruct-2507-Q4_K_M.gguf") == .qwen3_4B)
+        precondition(LLMModelOption.matching(file: "custom.gguf") == nil)
         let snippets = [SnippetEntry(trigger: "我的邮箱", expansion: "test@example.com")]
         precondition(Prompts.applySnippets("我的邮箱。", snippets: snippets) == "test@example.com")
         precondition(Prompts.applySnippets("请发到我的邮箱谢谢", snippets: snippets) == "请发到test@example.com谢谢")

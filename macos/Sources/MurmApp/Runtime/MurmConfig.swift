@@ -10,8 +10,8 @@ struct MurmConfig: Sendable {
     var asrShortUtteranceFullDecodeS: Double = 5.0
 
     // Stage-2 LLM: local llama-server (GGUF) or optional remote OpenAI-compatible API
-    var llmGGUFRepo: String = "unsloth/Qwen3-4B-Instruct-2507-GGUF"
-    var llmGGUFFile: String = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+    var llmGGUFRepo: String = "unsloth/gemma-4-E4B-it-GGUF"
+    var llmGGUFFile: String = "gemma-4-E4B-it-Q4_K_M.gguf"
     var llmAPIBaseURL: String = ""
     var llmAPIKey: String = ""
     var llmAPIModel: String = ""
@@ -24,7 +24,7 @@ struct MurmConfig: Sendable {
 
     var recordings = RecordingPolicy()
 
-    var defaultMode: String = "clean"
+    var defaultMode: String = "raw"
     var sampleRate: Int = 16_000
     var channels: Int = 1
 

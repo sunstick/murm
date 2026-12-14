@@ -28,7 +28,7 @@ actor NativeLLMService {
         var baseURL: URL { URL(string: "http://\(host):\(port)")! }
     }
 
-    private let config: MurmConfig
+    private var config: MurmConfig
     private let modelStore: HFModelStore
     private let localSession: URLSession
     private let remoteSession: URLSession
@@ -60,6 +60,19 @@ actor NativeLLMService {
     }
 
     var isRemote: Bool { config.usesRemoteLLMAPI }
+
+    var displayModelName: String { config.effectiveLLMDisplayModel }
+
+    /// Updates the configured local GGUF model and unloads any running local server
+    /// so the next Clean / Command dictation lazily loads the newly selected model.
+    func updateLocalModel(repo: String, file: String) async {
+        guard config.llmGGUFRepo != repo || config.llmGGUFFile != file else { return }
+        config.llmGGUFRepo = repo
+        config.llmGGUFFile = file
+        if !isRemote {
+            await stop()
+        }
+    }
 
     var isRunning: Bool {
         if isRemote { return true }

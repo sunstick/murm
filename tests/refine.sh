@@ -30,7 +30,10 @@ test "$(wc -l < "$work/mistakes.jsonl")" -eq 1
 cmp "$wav" "$work"/mistakes/audio/*.wav
 rm "$wav"
 if [[ "$*" == "--models" ]]; then
-  gguf="$HOME/.murm/models/gguf/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+  gguf="$HOME/.murm/models/gguf/gemma-4-E4B-it-Q4_K_M.gguf"
+  if [ ! -f "$gguf" ]; then
+    gguf="$HOME/.murm/models/gguf/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+  fi
   for mode in asr llm e2e; do
     refine replay "$mode" --id 1 --gguf "$gguf" | tee "$work/report"
     grep -q 'Compared 1, skipped 0' "$work/report"

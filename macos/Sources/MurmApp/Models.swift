@@ -2,15 +2,43 @@ import Carbon.HIToolbox
 import Foundation
 
 enum DictationMode: String, CaseIterable, Identifiable {
-    case clean
     case raw
+    case clean
 
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .clean: return "Clean (LLM)"
         case .raw: return "Raw (Fast)"
+        case .clean: return "Clean (LLM)"
         }
+    }
+}
+
+enum LLMModelOption: String, CaseIterable, Identifiable {
+    case gemma4E4B = "gemma-4-E4B-it-Q4_K_M.gguf"
+    case qwen3_4B = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .gemma4E4B: return "Gemma 4 E4B (5 GB)"
+        case .qwen3_4B: return "Qwen3-4B (2.5 GB)"
+        }
+    }
+
+    var repo: String {
+        switch self {
+        case .gemma4E4B: return "unsloth/gemma-4-E4B-it-GGUF"
+        case .qwen3_4B: return "unsloth/Qwen3-4B-Instruct-2507-GGUF"
+        }
+    }
+
+    var file: String { rawValue }
+
+    static func matching(file: String) -> LLMModelOption? {
+        let name = URL(fileURLWithPath: file).lastPathComponent
+        return allCases.first { $0.file.caseInsensitiveCompare(name) == .orderedSame }
     }
 }
 

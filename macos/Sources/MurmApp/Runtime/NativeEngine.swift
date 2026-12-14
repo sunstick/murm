@@ -40,6 +40,16 @@ final class NativeEngine: @unchecked Sendable {
         watchdogTask?.cancel()
     }
 
+    var initialConfig: MurmConfig { config }
+
+    func setLocalLLMModel(repo: String, file: String) async {
+        var updated = MurmConfig.load()
+        updated.llmGGUFRepo = repo
+        updated.llmGGUFFile = file
+        updated.save()
+        await llm.updateLocalModel(repo: repo, file: file)
+    }
+
     // MARK: - Status & Telemetry
 
     func status() async -> DaemonStatusResponse {
@@ -467,9 +477,9 @@ actor NativeDictationSession {
         var rawText = ""
         var stage = "asr"
         var timings: [String: Any] = ["asr_full_decode": shortFullDecode]
+        let llmModelLabel: String? = (mode == "raw") ? nil : await llm.displayModelName
         func persist(_ cleanText: String, preSnippetText: String?, failureStage: String? = nil) -> Int {
             let modeLabel = (mode == "clean" && style != "default") ? "\(mode):\(style)" : mode
-            let llmModelLabel: String? = (mode == "raw") ? nil : config.effectiveLLMDisplayModel
             return store.recordHistory(
                 source: mode == "command" ? "stream:cmd" : "stream",
                 mode: modeLabel,

@@ -9,8 +9,18 @@ import SwiftUI
 @MainActor
 final class AppController: ObservableObject {
     // User settings
-    @Published var mode: DictationMode = .clean {
-        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "murm.mode") }
+    @Published var mode: DictationMode = .raw {
+        didSet {
+            guard !isLoadingSettings else { return }
+            UserDefaults.standard.set(mode.rawValue, forKey: "murm.mode")
+        }
+    }
+    @Published var llmModelChoice: LLMModelOption = .gemma4E4B {
+        didSet {
+            guard !isLoadingSettings else { return }
+            let choice = llmModelChoice
+            Task { await self.applyLLMModelChoice(choice) }
+        }
     }
     @Published var styleChoice: StyleOption = .auto {
         didSet { UserDefaults.standard.set(styleChoice.rawValue, forKey: "murm.style") }
@@ -64,10 +74,11 @@ final class AppController: ObservableObject {
     private var activeSession: NativeDictationSession?
     private var sessionStartTask: Task<NativeDictationSession, Error>?
     private var activeCommitTask: Task<DictationResult, Error>?
-    private var activeMode: String = "clean"
+    private var activeMode: String = "raw"
     private var activeStyle: String = "default"
     private var activeSelectedText: String = ""
     private var activeContext: String = ""
+    private var isLoadingSettings = false
     private var isRecording = false
     private var isFinalizing = false
     private var dictationSessionID: UInt64 = 0
@@ -80,6 +91,16 @@ final class AppController: ObservableObject {
     private var llmStatusText: String?
 
     var isDictating: Bool { isRecording || isFinalizing }
+
+    var usesCustomLLMConfig: Bool {
+        let cfg = engine.initialConfig
+        return cfg.usesRemoteLLMAPI || LLMModelOption.matching(file: cfg.llmGGUFFile) == nil
+    }
+
+    var customLLMDisplayName: String {
+        let cfg = engine.initialConfig
+        return cfg.usesRemoteLLMAPI ? "API · \(cfg.effectiveLLMDisplayModel)" : cfg.effectiveLLMDisplayModel
+    }
 
     var menuBarIcon: String {
         switch hudPhase {
@@ -110,8 +131,15 @@ final class AppController: ObservableObject {
     }
 
     private func loadSavedSettings() {
+        isLoadingSettings = true
+        defer { isLoadingSettings = false }
         if let m = UserDefaults.standard.string(forKey: "murm.mode"), let val = DictationMode(rawValue: m) {
             mode = val
+        } else {
+            mode = DictationMode(rawValue: engine.initialConfig.defaultMode) ?? .raw
+        }
+        if let matched = LLMModelOption.matching(file: engine.initialConfig.llmGGUFFile) {
+            llmModelChoice = matched
         }
         if let s = UserDefaults.standard.string(forKey: "murm.style"), let val = StyleOption(rawValue: s) {
             styleChoice = val
@@ -278,6 +306,12 @@ final class AppController: ObservableObject {
     func unloadLLM() async {
         guard !isDictating else { return }
         await engine.unload(target: "llm")
+        await refreshStatus()
+    }
+
+    private func applyLLMModelChoice(_ choice: LLMModelOption) async {
+        guard !isDictating else { return }
+        await engine.setLocalLLMModel(repo: choice.repo, file: choice.file)
         await refreshStatus()
     }
 
