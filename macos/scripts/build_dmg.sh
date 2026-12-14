@@ -128,8 +128,18 @@ SIGN_ID="${MURM_SIGN_IDENTITY:-}"
 if [[ "$SIGN_ID" == "adhoc" || "$SIGN_ID" == "-" ]]; then
   SIGN_ID=""
 elif [[ -z "$SIGN_ID" ]]; then
+  # For distributable DMGs, only auto-select a Developer ID distribution certificate.
+  # Do not auto-pick machine-local certs (e.g. "Murm Dev" or "Apple Development"):
+  # UpdateManager only preserves another dev's local "Murm Dev" TCC grants when the
+  # published DMG is ad-hoc signed. Override explicitly via MURM_SIGN_IDENTITY if needed.
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -En 's/.*"(Developer ID Application:[^"]*|Murm Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
+    | sed -En 's/.*"(Developer ID Application:[^"]*)".*/\1/p' | head -n 1 || true)"
+fi
+
+if [[ -n "$SIGN_ID" ]]; then
+  echo "    Signing identity: $SIGN_ID"
+else
+  echo "    Signing identity: ad-hoc (bundle ID: com.sunstick.murm)"
 fi
 
 USE_HARDENED_RUNTIME=false
