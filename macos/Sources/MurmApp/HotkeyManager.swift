@@ -206,6 +206,14 @@ final class HotkeyManager {
     // MARK: - Backend 2: Accessibility CGEventTap (Single Modifier Hold-to-Talk)
 
     private func startEventTap() -> Bool {
+        // Gate strictly on Accessibility before creating the tap. Once Accessibility is granted,
+        // macOS TCC also satisfies kTCCServiceListenEvent without prompting for Input Monitoring,
+        // and keeping `.listenOnly` avoids putting the main run loop synchronously in the global
+        // keyboard event pipeline.
+        guard ContextAndPaste.accessibilityAuthorized(prompt: false) else {
+            return false
+        }
+
         let mask: CGEventMask =
             (1 << CGEventType.flagsChanged.rawValue) |
             (1 << CGEventType.keyDown.rawValue)
@@ -250,8 +258,16 @@ final class HotkeyManager {
 
     private func handleTapEvent(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            if ContextAndPaste.accessibilityAuthorized(prompt: false), let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
+            } else {
+                let wasHeld = isHeld
+                stopEventTap()
+                if wasHeld {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onCancel?()
+                    }
+                }
             }
             return
         }

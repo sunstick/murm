@@ -23,23 +23,36 @@ final class AppController: ObservableObject {
         }
     }
     @Published var styleChoice: StyleOption = .auto {
-        didSet { UserDefaults.standard.set(styleChoice.rawValue, forKey: "murm.style") }
+        didSet {
+            guard !isLoadingSettings else { return }
+            UserDefaults.standard.set(styleChoice.rawValue, forKey: "murm.style")
+        }
     }
     @Published var hotkeyChoice: HotkeyChoice = .optionSpace {
         didSet {
+            guard !isLoadingSettings else { return }
             UserDefaults.standard.set(hotkeyChoice.rawValue, forKey: "murm.hotkey")
             hotkeyManager.hotkey = hotkeyChoice
             hotkeyActive = hotkeyManager.start()
         }
     }
     @Published var clausePipelineEnabled: Bool = true {
-        didSet { UserDefaults.standard.set(clausePipelineEnabled, forKey: "murm.pipeline") }
+        didSet {
+            guard !isLoadingSettings else { return }
+            UserDefaults.standard.set(clausePipelineEnabled, forKey: "murm.pipeline")
+        }
     }
     @Published var soundCueEnabled: Bool = true {
-        didSet { UserDefaults.standard.set(soundCueEnabled, forKey: "murm.soundCue") }
+        didSet {
+            guard !isLoadingSettings else { return }
+            UserDefaults.standard.set(soundCueEnabled, forKey: "murm.soundCue")
+        }
     }
     @Published var preferClipboardMode: Bool = false {
-        didSet { UserDefaults.standard.set(preferClipboardMode, forKey: "murm.preferClipboardMode") }
+        didSet {
+            guard !isLoadingSettings else { return }
+            UserDefaults.standard.set(preferClipboardMode, forKey: "murm.preferClipboardMode")
+        }
     }
 
     // Live UI & status state
@@ -111,11 +124,10 @@ final class AppController: ObservableObject {
     }
 
     init() {
-        refreshPermissions()
         loadSavedSettings()
         wireCallbacks()
         hotkeyManager.hotkey = hotkeyChoice
-        hotkeyActive = hotkeyManager.start()
+        refreshPermissions()
         startPolling()
         updater.startPeriodicChecks()
         Task {
@@ -235,7 +247,12 @@ final class AppController: ObservableObject {
         hasMicPermission = ContextAndPaste.microphoneAuthorized()
         let axNow = ContextAndPaste.accessibilityAuthorized(prompt: false)
         hasAccessibilityPermission = axNow
-        if (!hotkeyChoice.requiresAccessibility || axNow) && !hotkeyManager.isRunning {
+        if hotkeyChoice.requiresAccessibility && !axNow {
+            if hotkeyManager.isRunning {
+                hotkeyManager.stop()
+            }
+            hotkeyActive = false
+        } else if (!hotkeyChoice.requiresAccessibility || axNow) && !hotkeyManager.isRunning {
             hotkeyActive = hotkeyManager.start()
         }
     }
