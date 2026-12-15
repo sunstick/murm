@@ -34,14 +34,34 @@ actor NativeLLMService {
     private let remoteSession: URLSession
 
     private var process: Process?
+    private var stdinPipe: Pipe?
+    private var stdoutPipe: Pipe?
     private var stderrPipe: Pipe?
+    private var childPID: Int32 = 0
     private var endpoint: LocalEndpoint?
     private var lastUsedAt: Date = .distantPast
     private var inFlightRequests: Int = 0
     private var startTask: Task<LocalEndpoint, Error>?
 
     // Updated synchronously right after `proc.run()` so `applicationWillTerminate` never misses a PID.
-    private let livePID = OSAllocatedUnfairLock(initialState: Int32(0))
+    private let livePIDs = OSAllocatedUnfairLock(initialState: (supervisor: Int32(0), child: Int32(0)))
+
+    // Parent-death watchdog: closes `llama-server` automatically on stdin EOF (including if Murm
+    // crashes with SIGABRT/SIGSEGV/SIGKILL) while forwarding llama-server's exact exit code.
+    private static let supervisorScript = """
+    exec 3<&0
+    "$@" </dev/null >/dev/null 3<&- &
+    child=$!
+    printf '%s\\n' "$child"
+    ( while IFS= read -r _ <&3; do :; done; kill -TERM "$child" 2>/dev/null || true; sleep 1; kill -KILL "$child" 2>/dev/null || true ) >/dev/null 2>&1 &
+    watcher=$!
+    exec 3<&-
+    trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; kill -TERM "$watcher" 2>/dev/null || true; exit 0' TERM INT HUP
+    wait "$child"
+    rc=$?
+    kill -TERM "$watcher" 2>/dev/null || true
+    exit "$rc"
+    """
 
     init(config: MurmConfig, modelStore: HFModelStore) {
         self.config = config
@@ -126,9 +146,12 @@ actor NativeLLMService {
 
     /// Synchronous SIGTERM for `applicationWillTerminate` so llama-server (~2.5 GB) never orphans.
     nonisolated func terminateSync() {
-        let pid = livePID.withLock { $0 }
-        if pid > 0 {
-            kill(pid, SIGTERM)
+        let pids = livePIDs.withLock { $0 }
+        if pids.child > 0 {
+            kill(pids.child, SIGTERM)
+        }
+        if pids.supervisor > 0 {
+            kill(pids.supervisor, SIGTERM)
         }
     }
 
@@ -190,10 +213,7 @@ actor NativeLLMService {
         let port = try pickFreeLoopbackPort()
         let t0 = CFAbsoluteTimeGetCurrent()
 
-        let proc = Process()
-        proc.executableURL = binaryURL
-        // Keep stderr errors enabled (no `--log-disable`) with plain non-ANSI formatting so failures surface cleanly.
-        proc.arguments = [
+        let llamaArgs = [
             "-m", ggufURL.path,
             "--host", "127.0.0.1",
             "--port", String(port),
@@ -205,11 +225,19 @@ actor NativeLLMService {
             "--no-webui",
             "--log-colors", "off",
         ]
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
 
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // Keep stderr errors enabled (no `--log-disable`) with plain non-ANSI formatting so failures surface cleanly.
+        proc.arguments = ["-c", Self.supervisorScript, "murm-llama-supervisor", binaryURL.path] + llamaArgs
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
         let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
         proc.standardError = errPipe
+
         let errBuffer = StderrRingBuffer()
         errPipe.fileHandleForReading.readabilityHandler = { fh in
             let data = fh.availableData
@@ -223,8 +251,17 @@ actor NativeLLMService {
         try Task.checkCancellation()
         try proc.run()
         self.process = proc
+        self.stdinPipe = inPipe
+        self.stdoutPipe = outPipe
         self.stderrPipe = errPipe
-        livePID.withLock { $0 = proc.processIdentifier }
+        livePIDs.withLock { $0 = (supervisor: proc.processIdentifier, child: 0) }
+
+        let spawnedChildPID = await readChildPID(from: outPipe.fileHandleForReading, timeoutSeconds: 5.0)
+        try? outPipe.fileHandleForReading.close()
+        self.stdoutPipe = nil
+        let effectivePID = spawnedChildPID > 0 ? spawnedChildPID : proc.processIdentifier
+        self.childPID = effectivePID
+        livePIDs.withLock { $0.child = effectivePID }
 
         let healthURL = URL(string: "http://127.0.0.1:\(port)/health")!
         let deadline = Date().addingTimeInterval(60.0)
@@ -275,7 +312,7 @@ actor NativeLLMService {
         let ep = LocalEndpoint(
             host: "127.0.0.1",
             port: port,
-            pid: proc.processIdentifier,
+            pid: effectivePID,
             modelPath: ggufURL.path,
             startupS: startupS
         )
@@ -296,11 +333,20 @@ actor NativeLLMService {
     }
 
     private func forceKill() async {
+        // Closing stdin triggers the supervisor's EOF watchdog immediately.
+        try? stdinPipe?.fileHandleForWriting.close()
+        let targetChild = childPID
+        if targetChild > 0 {
+            kill(targetChild, SIGTERM)
+        }
         if let proc = process, proc.isRunning {
             proc.terminate()
             let deadline = Date().addingTimeInterval(2.0)
             while proc.isRunning && Date() < deadline {
                 try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            if targetChild > 0 {
+                kill(targetChild, SIGKILL)
             }
             if proc.isRunning {
                 kill(proc.processIdentifier, SIGKILL)
@@ -311,10 +357,59 @@ actor NativeLLMService {
 
     private func cleanupExitedProcess() {
         stderrPipe?.fileHandleForReading.readabilityHandler = nil
+        stdoutPipe?.fileHandleForReading.readabilityHandler = nil
+        try? stdinPipe?.fileHandleForWriting.close()
+        try? stdoutPipe?.fileHandleForReading.close()
         process = nil
+        stdinPipe = nil
+        stdoutPipe = nil
         stderrPipe = nil
+        childPID = 0
         endpoint = nil
-        livePID.withLock { $0 = 0 }
+        livePIDs.withLock { $0 = (supervisor: 0, child: 0) }
+    }
+
+    private func readChildPID(from handle: FileHandle, timeoutSeconds: Double) async -> Int32 {
+        await withCheckedContinuation { continuation in
+            let state = OSAllocatedUnfairLock(initialState: (buffer: Data(), done: false))
+            let finish: @Sendable (Int32) -> Void = { pid in
+                let shouldResume = state.withLock { s -> Bool in
+                    if s.done { return false }
+                    s.done = true
+                    return true
+                }
+                if shouldResume {
+                    handle.readabilityHandler = nil
+                    continuation.resume(returning: pid)
+                }
+            }
+            let timeoutTask = Task.detached(priority: .userInitiated) {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                finish(0)
+            }
+            handle.readabilityHandler = { fh in
+                let chunk = fh.availableData
+                if chunk.isEmpty {
+                    timeoutTask.cancel()
+                    let parsed: Int32 = state.withLock { s in
+                        let str = String(data: s.buffer, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        return Int32(str) ?? 0
+                    }
+                    finish(parsed)
+                    return
+                }
+                let maybePID: Int32? = state.withLock { s in
+                    s.buffer.append(chunk)
+                    guard let nl = s.buffer.firstIndex(of: 0x0A) else { return nil }
+                    let str = String(data: s.buffer[..<nl], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return Int32(str) ?? 0
+                }
+                if let pid = maybePID {
+                    timeoutTask.cancel()
+                    finish(pid)
+                }
+            }
+        }
     }
 
     // MARK: - Inference Operations
