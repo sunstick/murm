@@ -10,6 +10,7 @@ enum CrashDiagnostics {
     nonisolated(unsafe) private static var crashLogPathBuf = [CChar](repeating: 0, count: 512)
     nonisolated(unsafe) private static var breadcrumbBuf = [CChar](repeating: 0, count: 256)
     nonisolated(unsafe) private static var breadcrumbLen: Int = 0
+    nonisolated(unsafe) private static var signalHandled: Int32 = 0
 
     static func install() {
         let homeDir = MurmConfig.dbURL.deletingLastPathComponent()
@@ -80,6 +81,13 @@ enum CrashDiagnostics {
     }
 
     fileprivate static func handleFatalSignal(_ sig: Int32) {
+        // Restore default handler immediately and guard against re-entry across threads.
+        Darwin.signal(sig, SIG_DFL)
+        if signalHandled != 0 {
+            Darwin._exit(128 + sig)
+        }
+        signalHandled = 1
+
         let fd = crashLogPathBuf.withUnsafeBufferPointer { buf -> Int32 in
             guard let base = buf.baseAddress, base.pointee != 0 else { return -1 }
             return Darwin.open(base, O_WRONLY | O_CREAT | O_APPEND, 0o644)
@@ -109,8 +117,13 @@ enum CrashDiagnostics {
             writeLiteral(fd, "=== END ===\n")
             Darwin.close(fd)
         }
-        // SA_RESETHAND restored SIG_DFL; re-raise so macOS CrashReporter still records the crash.
-        Darwin.raise(sig)
+        // Unblock and re-deliver signal so the process terminates immediately without looping.
+        var mask = sigset_t()
+        sigemptyset(&mask)
+        sigaddset(&mask, sig)
+        sigprocmask(SIG_UNBLOCK, &mask, nil)
+        Darwin.kill(getpid(), sig)
+        Darwin._exit(128 + sig)
     }
 
     private static func writeLiteral(_ fd: Int32, _ str: StaticString) {
