@@ -4,6 +4,7 @@ import AppKit
 enum MurmEntry {
     @MainActor
     static func main() {
+        CrashDiagnostics.install()
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = MurmAppDelegate()

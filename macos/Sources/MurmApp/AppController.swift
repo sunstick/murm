@@ -362,6 +362,7 @@ final class AppController: ObservableObject {
 
     func beginDictation(isCommand: Bool) async {
         guard !isRecording, !isFinalizing else { return }
+        CrashDiagnostics.breadcrumb("beginDictation.start")
         hideToastTask?.cancel()
         lastError = nil
 
@@ -518,6 +519,7 @@ final class AppController: ObservableObject {
 
     func commitDictation() async {
         guard isRecording else { return }
+        CrashDiagnostics.breadcrumb("commitDictation.start")
         let sessionID = dictationSessionID
         isRecording = false
         isFinalizing = true
@@ -527,9 +529,11 @@ final class AppController: ObservableObject {
 
         // Stop mic and drain final tail; AudioCapture guarantees all earlier onPCMChunk callbacks
         // have already returned before `stopAndDrainTailAsync()` completes.
+        CrashDiagnostics.breadcrumb("commitDictation.audioStop")
         let finalTail = await audio.stopAndDrainTailAsync()
         guard dictationSessionID == sessionID else { return }
         finishPCMSink(trailingChunk: finalTail)
+        CrashDiagnostics.breadcrumb("commitDictation.awaitSession")
 
         // Obtain the session, awaiting cold startup / model download if still in progress
         // (never silently dropping audio after a hard 15s cutoff; user can press Esc anytime).
@@ -574,6 +578,7 @@ final class AppController: ObservableObject {
         }
 
         activeSession = sess
+        CrashDiagnostics.breadcrumb("commitDictation.sessCommit")
         let commitTask = Task<DictationResult, Error> {
             try await sess.commit()
         }
@@ -582,6 +587,7 @@ final class AppController: ObservableObject {
         do {
             let result = try await commitTask.value
             guard dictationSessionID == sessionID else { return }
+            CrashDiagnostics.breadcrumb("commitDictation.paste")
             activeCommitTask = nil
             activeSession = nil
             isFinalizing = false
@@ -600,6 +606,7 @@ final class AppController: ObservableObject {
                 }
                 showDoneToast(badge)
             }
+            CrashDiagnostics.breadcrumb("commitDictation.done")
             await refreshStatus()
         } catch is CancellationError {
             guard dictationSessionID == sessionID else { return }

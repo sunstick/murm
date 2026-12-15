@@ -499,6 +499,7 @@ actor NativeDictationSession {
 
         do {
             try Task.checkCancellation()
+            CrashDiagnostics.breadcrumb("sess.commit.asr")
             let (transcript, asrReleaseMS) = try await asr.transcribeWAV(
                 wavBytes: wavBytes,
                 prompt: hotwordPrompt,
@@ -520,6 +521,7 @@ actor NativeDictationSession {
                 "prefix_cache_hit": false,
             ]
             let snippets = await store.listSnippetsAsync()
+            CrashDiagnostics.breadcrumb("sess.commit.llm:\(mode)")
 
             if Prompts.isNoiseOrHotwordEcho(rawText) {
                 await pipeline?.cancel()
@@ -575,6 +577,7 @@ actor NativeDictationSession {
             }
 
             try Task.checkCancellation()
+            CrashDiagnostics.breadcrumb("sess.commit.persist")
             let histID = persist(cleanText, preSnippetText: preSnippetText)
             await endASRSessionOnce()
 
