@@ -152,7 +152,7 @@ final class AudioCapture: @unchecked Sendable {
         }
 
         pcmQueue.sync {
-            self.pendingPCM.removeAll(keepingCapacity: true)
+            self.pendingPCM = Data()
         }
 
         let targetUID = deviceUID(of: deviceID)
@@ -194,9 +194,10 @@ final class AudioCapture: @unchecked Sendable {
                 guard let self else { return }
                 self.pendingPCM.append(data)
                 while self.pendingPCM.count >= self.chunkByteSize {
-                    let slice = self.pendingPCM.prefix(self.chunkByteSize)
-                    self.pendingPCM.removeFirst(self.chunkByteSize)
-                    self.onPCMChunk?(Data(slice))
+                    let chunk = Data(self.pendingPCM.prefix(self.chunkByteSize))
+                    let remaining = self.pendingPCM.dropFirst(self.chunkByteSize)
+                    self.pendingPCM = remaining.isEmpty ? Data() : Data(remaining)
+                    self.onPCMChunk?(chunk)
                 }
             }
         }
@@ -292,15 +293,15 @@ final class AudioCapture: @unchecked Sendable {
     private func stopAndDiscardOnLifecycleQueue() {
         teardownActiveSessionOnLifecycleQueue()
         pcmQueue.sync {
-            pendingPCM.removeAll(keepingCapacity: true)
+            pendingPCM = Data()
         }
     }
 
     private func stopAndDrainTailOnLifecycleQueue() -> Data {
         teardownActiveSessionOnLifecycleQueue()
         return pcmQueue.sync {
-            let tail = pendingPCM
-            pendingPCM.removeAll(keepingCapacity: true)
+            let tail = Data(pendingPCM)
+            pendingPCM = Data()
             return tail
         }
     }
