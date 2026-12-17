@@ -10,7 +10,7 @@ export MURM_ASR_BINARY="${MURM_ASR_BINARY:-$runtime_dir/qwen3_asr_server}"
 export MURM_LLAMA_BINARY="${MURM_LLAMA_BINARY:-$runtime_dir/llama-server}"
 mkdir -p .build
 bin=.build/native-bench
-sources=(macos/Sources/MurmApp/{Models,Runtime/*}.swift bench/*.swift)
+sources=(macos/Sources/MurmApp/{Models,CrashDiagnostics,Runtime/*}.swift bench/*.swift)
 for file in "${sources[@]}" "$0"; do
   if [[ ! -x "$bin" || "$file" -nt "$bin" ]]; then
     swiftc -D MURM_BENCH "${sources[@]}" -o "$bin"
