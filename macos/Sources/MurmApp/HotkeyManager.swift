@@ -3,28 +3,50 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
-/// Pure Hold-to-Talk global hotkey manager supporting TWO backends:
+/// Global hotkey manager supporting Hold-to-Talk AND Double-Tap Long Recording across TWO backends:
 ///
 /// 1. **Zero-Permission Carbon `RegisterEventHotKey`** (`⌥ + Space`, `⌃ + Space` + `+⇧` Command Mode):
 ///    Works on locked-down / corporate MDM Macs with ZERO Accessibility or Input Monitoring permissions.
 ///    Hold to talk, release to commit immediately; `Esc` cancels while holding.
+///    Double-tap starts Long Recording mode; press once more to stop.
 ///
 /// 2. **Accessibility `CGEventTap`** (`Right Option`, `Fn`, `Right Command`):
 ///    Single-modifier hold-to-talk when Accessibility permission is available.
 ///    Automatically cancels if another key is pressed (e.g. `⌥ + ←`) so normal shortcuts never misfire.
+///    Double-tap starts Long Recording mode; tap once more (without another key) to stop.
 final class HotkeyManager {
     var hotkey: HotkeyChoice = .rightOption
+
+    var isLongRecordingMode: Bool = false {
+        didSet {
+            if isLongRecordingMode != oldValue {
+                lastQuickTapReleaseAt = 0
+                lastCarbonQuickTapReleaseAt = 0
+                longStopPressed = false
+                longStopInvalidated = false
+                if isLongRecordingMode {
+                    unregisterEscapeHotKey()
+                }
+            }
+        }
+    }
 
     var onPressStart: ((_ isCommand: Bool) -> Void)?
     var onReleaseCommit: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onLongRecordStart: (() -> Void)?
+    var onLongRecordStop: (() -> Void)?
 
     // CGEventTap state
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var isHeld = false
+    private var heldWasCommand = false
     private var pressStartedAt: TimeInterval = 0
-    private let minimumHoldSeconds: TimeInterval = 0.16
+    private var lastQuickTapReleaseAt: TimeInterval = 0
+    private var suppressReleaseForLongToggle = false
+    private var longStopPressed = false
+    private var longStopInvalidated = false
 
     // Carbon RegisterEventHotKey state
     private var carbonHandlerRef: EventHandlerRef?
@@ -32,7 +54,14 @@ final class HotkeyManager {
     private var commandHotKeyRef: EventHotKeyRef?
     private var escapeHotKeyRef: EventHotKeyRef?
     private var carbonHeld = false
+    private var carbonHeldWasCommand = false
     private var carbonPressedAt: TimeInterval = 0
+    private var lastCarbonQuickTapReleaseAt: TimeInterval = 0
+    private var carbonSuppressRelease = false
+
+    private let minimumHoldSeconds: TimeInterval = 0.16
+    private let doubleTapMaxHoldSeconds: TimeInterval = 0.28
+    private let doubleTapMaxGapSeconds: TimeInterval = 0.42
 
     private static let hotKeySignature: OSType = 0x534F5454 // 'SOTT'
     private static let dictateHotKeyID: UInt32 = 1
@@ -56,11 +85,17 @@ final class HotkeyManager {
     func stop() {
         stopEventTap()
         stopCarbonHotKeys()
+        lastQuickTapReleaseAt = 0
+        lastCarbonQuickTapReleaseAt = 0
     }
 
     func resetSessionState() {
         isHeld = false
+        heldWasCommand = false
         carbonHeld = false
+        carbonHeldWasCommand = false
+        longStopPressed = false
+        longStopInvalidated = false
         unregisterEscapeHotKey()
     }
 
@@ -177,20 +212,56 @@ final class HotkeyManager {
         }
 
         let isCommand = (hkID.id == Self.commandHotKeyID)
+        let now = Date().timeIntervalSinceReferenceDate
+
+        if isLongRecordingMode {
+            guard !isCommand else { return }
+            if kind == UInt32(kEventHotKeyPressed) {
+                guard !carbonSuppressRelease else { return }
+                carbonSuppressRelease = true
+                lastCarbonQuickTapReleaseAt = 0
+                DispatchQueue.main.async { [weak self] in
+                    self?.onLongRecordStop?()
+                }
+            } else if kind == UInt32(kEventHotKeyReleased) {
+                carbonSuppressRelease = false
+            }
+            return
+        }
 
         if kind == UInt32(kEventHotKeyPressed) {
-            guard !carbonHeld else { return }
+            guard !carbonHeld && !carbonSuppressRelease else { return }
+            if !isCommand, lastCarbonQuickTapReleaseAt > 0, (now - lastCarbonQuickTapReleaseAt) <= doubleTapMaxGapSeconds {
+                lastCarbonQuickTapReleaseAt = 0
+                carbonSuppressRelease = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.onLongRecordStart?()
+                }
+                return
+            }
             carbonHeld = true
-            carbonPressedAt = Date().timeIntervalSinceReferenceDate
+            carbonHeldWasCommand = isCommand
+            carbonPressedAt = now
             registerEscapeHotKey()
             DispatchQueue.main.async { [weak self] in
                 self?.onPressStart?(isCommand)
             }
         } else if kind == UInt32(kEventHotKeyReleased) {
+            if carbonSuppressRelease {
+                carbonSuppressRelease = false
+                return
+            }
             guard carbonHeld else { return }
+            let wasCommand = carbonHeldWasCommand
             carbonHeld = false
+            carbonHeldWasCommand = false
             unregisterEscapeHotKey()
-            let heldFor = Date().timeIntervalSinceReferenceDate - carbonPressedAt
+            let heldFor = now - carbonPressedAt
+            if !wasCommand && heldFor <= doubleTapMaxHoldSeconds {
+                lastCarbonQuickTapReleaseAt = now
+            } else {
+                lastCarbonQuickTapReleaseAt = 0
+            }
             if heldFor < minimumHoldSeconds {
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()
@@ -275,9 +346,19 @@ final class HotkeyManager {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
         if type == .keyDown {
-            // Cancel on Esc OR if user pressed another key (e.g. Option+Arrow shortcut)
+            // In Long Recording mode, ignore general keystrokes (including Esc) and only invalidate
+            // a pending modifier stop-tap if another key was chorded (e.g. Option+Arrow).
+            if isLongRecordingMode {
+                if longStopPressed {
+                    longStopInvalidated = true
+                }
+                return
+            }
+            // Cancel hold-to-talk on Esc OR if user pressed another key (e.g. Option+Arrow shortcut)
             if isHeld {
                 isHeld = false
+                heldWasCommand = false
+                lastQuickTapReleaseAt = 0
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()
                 }
@@ -301,16 +382,65 @@ final class HotkeyManager {
             return
         }
 
+        let now = Date().timeIntervalSinceReferenceDate
+
+        if isLongRecordingMode {
+            if pressedNow {
+                if !suppressReleaseForLongToggle {
+                    longStopPressed = true
+                    longStopInvalidated = flags.contains(.maskShift)
+                }
+            } else {
+                if suppressReleaseForLongToggle {
+                    suppressReleaseForLongToggle = false
+                    return
+                }
+                if longStopPressed {
+                    let shouldStop = !longStopInvalidated
+                    longStopPressed = false
+                    longStopInvalidated = false
+                    if shouldStop {
+                        lastQuickTapReleaseAt = 0
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onLongRecordStop?()
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         if pressedNow && !isHeld {
-            isHeld = true
-            pressStartedAt = Date().timeIntervalSinceReferenceDate
             let isCommand = flags.contains(.maskShift)
+            if !isCommand, lastQuickTapReleaseAt > 0, (now - lastQuickTapReleaseAt) <= doubleTapMaxGapSeconds {
+                lastQuickTapReleaseAt = 0
+                suppressReleaseForLongToggle = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.onLongRecordStart?()
+                }
+                return
+            }
+            isHeld = true
+            heldWasCommand = isCommand
+            pressStartedAt = now
             DispatchQueue.main.async { [weak self] in
                 self?.onPressStart?(isCommand)
             }
-        } else if !pressedNow && isHeld {
+        } else if !pressedNow {
+            if suppressReleaseForLongToggle {
+                suppressReleaseForLongToggle = false
+                return
+            }
+            guard isHeld else { return }
+            let wasCommand = heldWasCommand
             isHeld = false
-            let heldFor = Date().timeIntervalSinceReferenceDate - pressStartedAt
+            heldWasCommand = false
+            let heldFor = now - pressStartedAt
+            if !wasCommand && heldFor <= doubleTapMaxHoldSeconds {
+                lastQuickTapReleaseAt = now
+            } else {
+                lastQuickTapReleaseAt = 0
+            }
             if heldFor < minimumHoldSeconds {
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()

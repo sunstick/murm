@@ -32,6 +32,7 @@ final class MurmStore: @unchecked Sendable {
         queue.async { [self] in
             if let db {
                 sqlite3_exec(db, "UPDATE history SET audio_status='Interrupted' WHERE audio_status='Pending' AND audio_path IS NULL", nil, nil, nil)
+                sqlite3_exec(db, "UPDATE long_sessions SET status='interrupted' WHERE status IN ('recording', 'paused')", nil, nil, nil)
                 reconcileLocked(db)
                 do { try pruneLocked(db) } catch { NSLog("Murm: recording cleanup failed") }
             }
@@ -84,6 +85,22 @@ final class MurmStore: @unchecked Sendable {
             clean_text TEXT NOT NULL,
             timings_json TEXT NOT NULL,
             asr_model TEXT NOT NULL,
+            llm_model TEXT
+        );
+        CREATE TABLE IF NOT EXISTS long_sessions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            duration_s REAL NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'recording',
+            audio_path TEXT NOT NULL,
+            markdown_path TEXT NOT NULL,
+            segments_json TEXT NOT NULL DEFAULT '[]',
+            raw_text TEXT NOT NULL DEFAULT '',
+            clean_text TEXT,
+            summary_text TEXT,
+            asr_model TEXT NOT NULL DEFAULT '',
             llm_model TEXT
         );
         """
@@ -645,5 +662,272 @@ final class MurmStore: @unchecked Sendable {
     private func columnText(_ stmt: OpaquePointer, _ index: Int32) -> String {
         guard let cStr = sqlite3_column_text(stmt, index) else { return "" }
         return String(cString: cStr)
+    }
+
+    private func columnOptionalText(_ stmt: OpaquePointer, _ index: Int32) -> String? {
+        guard sqlite3_column_type(stmt, index) != SQLITE_NULL else { return nil }
+        return columnText(stmt, index)
+    }
+
+    // MARK: - Long Recording Sessions
+
+    var transcriptsRootURL: URL {
+        home.appendingPathComponent("transcripts", isDirectory: true)
+    }
+
+    func prepareLongSessionDirectory(sessionID: String) throws -> (folder: URL, audioURL: URL, markdownURL: URL) {
+        let folder = transcriptsRootURL.appendingPathComponent(sessionID, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: folder,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let audioURL = folder.appendingPathComponent("audio.wav")
+        let markdownURL = folder.appendingPathComponent("transcript.md")
+        return (folder, audioURL, markdownURL)
+    }
+
+    func upsertLongSession(_ record: LongRecordingRecord) {
+        queue.sync {
+            guard let db else { return }
+            upsertLongSessionLocked(db, record: record)
+        }
+    }
+
+    func upsertLongSessionAsync(_ record: LongRecordingRecord) async {
+        await withCheckedContinuation { cont in
+            queue.async { [weak self] in
+                if let self, let db = self.db {
+                    self.upsertLongSessionLocked(db, record: record)
+                }
+                cont.resume()
+            }
+        }
+    }
+
+    func listLongSessions(limit: Int = 100) -> [LongRecordingRecord] {
+        queue.sync { listLongSessionsLocked(limit: limit) }
+    }
+
+    func listLongSessionsAsync(limit: Int = 100) async -> [LongRecordingRecord] {
+        await withCheckedContinuation { cont in
+            queue.async { [weak self] in
+                cont.resume(returning: self?.listLongSessionsLocked(limit: limit) ?? [])
+            }
+        }
+    }
+
+    func getLongSession(id: String) -> LongRecordingRecord? {
+        queue.sync {
+            guard let db else { return nil }
+            return getLongSessionLocked(db, id: id)
+        }
+    }
+
+    func renameLongSessionAsync(id: String, title: String) async -> LongRecordingRecord? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return await withCheckedContinuation { cont in
+            queue.async { [weak self] in
+                guard let self, let db = self.db, var record = self.getLongSessionLocked(db, id: id) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                record.title = trimmed
+                record.updatedAt = Date().timeIntervalSince1970
+                self.upsertLongSessionLocked(db, record: record)
+                cont.resume(returning: record)
+            }
+        }
+    }
+
+    func updateLongSessionPostProcessAsync(
+        id: String,
+        cleanText: String? = nil,
+        summaryText: String? = nil,
+        llmModel: String? = nil
+    ) async -> LongRecordingRecord? {
+        await withCheckedContinuation { cont in
+            queue.async { [weak self] in
+                guard let self, let db = self.db, var record = self.getLongSessionLocked(db, id: id) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                if let cleanText { record.cleanText = cleanText }
+                if let summaryText { record.summaryText = summaryText }
+                if let llmModel, !llmModel.isEmpty { record.llmModel = llmModel }
+                record.updatedAt = Date().timeIntervalSince1970
+                self.upsertLongSessionLocked(db, record: record)
+                cont.resume(returning: record)
+            }
+        }
+    }
+
+    func deleteLongSessionAsync(id: String) async -> Bool {
+        await withCheckedContinuation { cont in
+            queue.async { [weak self] in
+                guard let self, let db = self.db else {
+                    cont.resume(returning: false)
+                    return
+                }
+                let existing = self.getLongSessionLocked(db, id: id)
+                let sql = "DELETE FROM long_sessions WHERE id = ?"
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                    cont.resume(returning: false)
+                    return
+                }
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_text(stmt, 1, id, -1, Self.SQLITE_TRANSIENT)
+                let deleted = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0
+                if let existing {
+                    self.removeLongSessionFilesLocked(existing)
+                }
+                cont.resume(returning: deleted)
+            }
+        }
+    }
+
+    private func upsertLongSessionLocked(_ db: OpaquePointer, record: LongRecordingRecord) {
+        let segJSON: String = {
+            if let data = try? JSONEncoder().encode(record.segments),
+               let str = String(data: data, encoding: .utf8)
+            {
+                return str
+            }
+            return "[]"
+        }()
+        let sql = """
+        INSERT INTO long_sessions (
+            id, title, created_at, updated_at, duration_s, status,
+            audio_path, markdown_path, segments_json, raw_text,
+            clean_text, summary_text, asr_model, llm_model
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            updated_at = excluded.updated_at,
+            duration_s = excluded.duration_s,
+            status = excluded.status,
+            audio_path = excluded.audio_path,
+            markdown_path = excluded.markdown_path,
+            segments_json = excluded.segments_json,
+            raw_text = excluded.raw_text,
+            clean_text = excluded.clean_text,
+            summary_text = excluded.summary_text,
+            asr_model = excluded.asr_model,
+            llm_model = excluded.llm_model
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, record.id, -1, Self.SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, record.title, -1, Self.SQLITE_TRANSIENT)
+        sqlite3_bind_double(stmt, 3, record.createdAt)
+        sqlite3_bind_double(stmt, 4, record.updatedAt)
+        sqlite3_bind_double(stmt, 5, record.durationS)
+        sqlite3_bind_text(stmt, 6, record.status, -1, Self.SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 7, record.audioPath, -1, Self.SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 8, record.markdownPath, -1, Self.SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 9, segJSON, -1, Self.SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 10, record.rawText, -1, Self.SQLITE_TRANSIENT)
+        if let clean = record.cleanText {
+            sqlite3_bind_text(stmt, 11, clean, -1, Self.SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 11)
+        }
+        if let summary = record.summaryText {
+            sqlite3_bind_text(stmt, 12, summary, -1, Self.SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 12)
+        }
+        sqlite3_bind_text(stmt, 13, record.asrModel, -1, Self.SQLITE_TRANSIENT)
+        if let llmModel = record.llmModel {
+            sqlite3_bind_text(stmt, 14, llmModel, -1, Self.SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 14)
+        }
+        _ = sqlite3_step(stmt)
+
+        writeLongSessionMarkdownLocked(record)
+    }
+
+    private func writeLongSessionMarkdownLocked(_ record: LongRecordingRecord) {
+        let mdURL = URL(fileURLWithPath: record.markdownPath)
+        let folder = mdURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let data = record.renderMarkdown().data(using: .utf8) {
+            try? data.write(to: mdURL, options: .atomic)
+        }
+    }
+
+    private func removeLongSessionFilesLocked(_ record: LongRecordingRecord) {
+        let rootPath = transcriptsRootURL.resolvingSymlinksInPath().path
+        let folder = URL(fileURLWithPath: record.markdownPath).deletingLastPathComponent()
+        let resolvedFolder = folder.resolvingSymlinksInPath().path
+        guard resolvedFolder.hasPrefix(rootPath + "/"), folder.lastPathComponent == record.id else {
+            return
+        }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func listLongSessionsLocked(limit: Int) -> [LongRecordingRecord] {
+        guard let db else { return [] }
+        let sql = """
+        SELECT id, title, created_at, updated_at, duration_s, status,
+               audio_path, markdown_path, segments_json, raw_text,
+               clean_text, summary_text, asr_model, llm_model
+        FROM long_sessions
+        ORDER BY created_at DESC
+        LIMIT ?
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int(stmt, 1, Int32(max(1, min(500, limit))))
+        var out: [LongRecordingRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append(decodeLongSessionRow(stmt))
+        }
+        return out
+    }
+
+    private func getLongSessionLocked(_ db: OpaquePointer, id: String) -> LongRecordingRecord? {
+        let sql = """
+        SELECT id, title, created_at, updated_at, duration_s, status,
+               audio_path, markdown_path, segments_json, raw_text,
+               clean_text, summary_text, asr_model, llm_model
+        FROM long_sessions
+        WHERE id = ?
+        LIMIT 1
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, id, -1, Self.SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return decodeLongSessionRow(stmt)
+    }
+
+    private func decodeLongSessionRow(_ stmt: OpaquePointer) -> LongRecordingRecord {
+        let segStr = columnText(stmt, 8)
+        let segs: [TranscriptSegment] = segStr.data(using: .utf8)
+            .flatMap { try? JSONDecoder().decode([TranscriptSegment].self, from: $0) } ?? []
+        return LongRecordingRecord(
+            id: columnText(stmt, 0),
+            title: columnText(stmt, 1),
+            createdAt: sqlite3_column_double(stmt, 2),
+            updatedAt: sqlite3_column_double(stmt, 3),
+            durationS: sqlite3_column_double(stmt, 4),
+            status: columnText(stmt, 5),
+            audioPath: columnText(stmt, 6),
+            markdownPath: columnText(stmt, 7),
+            segments: segs,
+            rawText: columnText(stmt, 9),
+            cleanText: columnOptionalText(stmt, 10),
+            summaryText: columnOptionalText(stmt, 11),
+            asrModel: columnText(stmt, 12),
+            llmModel: columnOptionalText(stmt, 13)
+        )
     }
 }

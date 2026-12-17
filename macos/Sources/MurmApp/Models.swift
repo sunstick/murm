@@ -61,6 +61,30 @@ enum StyleOption: String, CaseIterable, Identifiable {
     }
 }
 
+enum LongSilenceTimeoutOption: Int, CaseIterable, Identifiable {
+    case off = 0
+    case thirtySeconds = 30
+    case oneMinute = 60
+    case threeMinutes = 180
+    case fiveMinutes = 300
+
+    var id: Int { rawValue }
+
+    var seconds: Double {
+        Double(rawValue)
+    }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .thirtySeconds: return "30s"
+        case .oneMinute: return "1 min"
+        case .threeMinutes: return "3 min"
+        case .fiveMinutes: return "5 min"
+        }
+    }
+}
+
 enum HotkeyChoice: String, CaseIterable, Identifiable {
     case optionSpace
     case controlSpace
@@ -124,8 +148,123 @@ enum HUDPhase: Equatable {
     case hidden
     case recording(isCommand: Bool, style: String)
     case finalizing(isCommand: Bool)
+    case longRecording(isPaused: Bool)
+    case longFinalizing
     case done(summary: String)
     case error(message: String)
+}
+
+struct TranscriptSegment: Codable, Identifiable, Equatable, Sendable {
+    let id: Int
+    let startS: Double
+    let endS: Double
+    let text: String
+
+    var timestampRangeLabel: String {
+        "\(Self.formatTimestamp(startS)) - \(Self.formatTimestamp(endS))"
+    }
+
+    static func formatTimestamp(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+}
+
+struct LongRecordingRecord: Identifiable, Equatable, Sendable {
+    let id: String
+    var title: String
+    let createdAt: Double
+    var updatedAt: Double
+    var durationS: Double
+    var status: String
+    let audioPath: String
+    let markdownPath: String
+    var segments: [TranscriptSegment]
+    var rawText: String
+    var cleanText: String?
+    var summaryText: String?
+    var asrModel: String
+    var llmModel: String?
+
+    var formattedDuration: String {
+        TranscriptSegment.formatTimestamp(durationS)
+    }
+
+    var createdDate: Date {
+        Date(timeIntervalSince1970: createdAt)
+    }
+
+    var isLive: Bool {
+        status == "recording" || status == "paused"
+    }
+
+    func renderMarkdown() -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let createdStr = df.string(from: createdDate)
+        let audioFile = URL(fileURLWithPath: audioPath).lastPathComponent
+        let safeTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
+
+        var lines: [String] = [
+            "---",
+            "id: \(id)",
+            "title: \"\(safeTitle)\"",
+            "created_at: \(createdStr)",
+            "duration: \(formattedDuration)",
+            "status: \(status)",
+            "audio: \(audioFile)",
+        ]
+        if !asrModel.isEmpty {
+            lines.append("asr_model: \(asrModel)")
+        }
+        if let llmModel, !llmModel.isEmpty {
+            lines.append("llm_model: \(llmModel)")
+        }
+        lines.append("---")
+        lines.append("")
+        lines.append("# \(title)")
+        lines.append("")
+
+        if let summary = summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            lines.append("## Summary")
+            lines.append("")
+            lines.append(summary)
+            lines.append("")
+        }
+
+        if let cleaned = cleanText?.trimmingCharacters(in: .whitespacesAndNewlines), !cleaned.isEmpty {
+            lines.append("## Cleaned Transcript")
+            lines.append("")
+            lines.append(cleaned)
+            lines.append("")
+        }
+
+        lines.append("## Transcript")
+        lines.append("")
+        if !segments.isEmpty {
+            for seg in segments {
+                let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                lines.append("- `[\(seg.timestampRangeLabel)]` \(text)")
+            }
+        } else {
+            let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedRaw.isEmpty {
+                lines.append(trimmedRaw)
+            } else {
+                lines.append("_No speech transcribed yet._")
+            }
+        }
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
 }
 
 struct DictionaryEntry: Decodable, Identifiable, Equatable {

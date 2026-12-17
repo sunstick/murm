@@ -199,6 +199,162 @@ enum Prompts {
         ]
     }
 
+    static func buildLongSummaryMessages(
+        transcript: String,
+        terms: [String]
+    ) -> [ChatMessage] {
+        let glossarySection = formatGlossarySection(terms: terms)
+        let systemContent = """
+        你是本地语音记录工具（Murm）的纪要整理助手。
+        任务：将 <transcript> 中的长时间语音转写稿整理成清晰、忠实原意的 Markdown 结构化摘要。
+
+        必须严格遵守：
+        1. 保持与原转写稿相同的主要语种（中文为主则用中文，英文为主则用英文，中英混说保留原英文术语），不要擅自翻译。
+        2. 严禁编造转写稿中没有出现的事实、数字、人名或结论；口语中的自我纠正只保留最终结论。
+        3. 输出简洁的 Markdown，按以下结构组织：
+           - ### 概览（1–2 句话概括主题与核心结论）
+           - ### 核心要点（3–7 条精炼要点列表）
+           - ### 待办与决定（仅当原文明确提到行动项、决定或下一步时输出；若没有则省略本节）
+        4. 直接输出 Markdown 正文，不要加开场白、结束语或外层代码块。
+
+        \(glossarySection)
+        """
+        let userContent = "<transcript>\n\(transcript)\n</transcript>"
+        return [
+            ChatMessage(role: "system", content: systemContent),
+            ChatMessage(role: "user", content: userContent),
+        ]
+    }
+
+    static func buildLongSummaryReduceMessages(
+        chunkSummaries: [String],
+        terms: [String]
+    ) -> [ChatMessage] {
+        let glossarySection = formatGlossarySection(terms: terms)
+        let systemContent = """
+        你是本地语音记录工具（Murm）的纪要汇总助手。
+        任务：将同一场长录音的分段摘要合并为一份完整、去重、逻辑连贯的 Markdown 最终摘要。
+
+        必须严格遵守：
+        1. 保持与分段摘要相同的语种与专有名词写法，不要编造未提及的信息。
+        2. 合并重复要点，保留关键细节与时间顺序。
+        3. 输出简洁的 Markdown，使用相同结构：
+           - ### 概览（1–2 句话概括整场内容）
+           - ### 核心要点（按主题归类的精炼要点列表）
+           - ### 待办与决定（仅当分段摘要中提到行动项或决定时输出；若没有则省略本节）
+        4. 直接输出 Markdown 正文，不要加开场白或外层代码块。
+
+        \(glossarySection)
+        """
+        let numbered = chunkSummaries.enumerated().map { idx, text in
+            "<part index=\"\(idx + 1)\">\n\(text)\n</part>"
+        }.joined(separator: "\n\n")
+        return [
+            ChatMessage(role: "system", content: systemContent),
+            ChatMessage(role: "user", content: numbered),
+        ]
+    }
+
+    /// Splits a long transcript into bounded character chunks (respecting segment / sentence boundaries)
+    /// so local 4K-context LLMs never overflow context or truncate output.
+    static func chunkLongText(
+        segments: [TranscriptSegment],
+        rawText: String,
+        maxChars: Int
+    ) -> [String] {
+        let limit = max(120, maxChars)
+        let units: [String]
+        if !segments.isEmpty {
+            units = segments
+                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        } else {
+            units = rawText
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        guard !units.isEmpty else { return [] }
+
+        var expanded: [String] = []
+        for unit in units {
+            if unit.count <= limit {
+                expanded.append(unit)
+            } else {
+                expanded.append(contentsOf: splitOversizedUnit(unit, maxChars: limit))
+            }
+        }
+
+        var chunks: [String] = []
+        var current = ""
+        for piece in expanded {
+            if current.isEmpty {
+                current = piece
+            } else if current.count + 1 + piece.count <= limit {
+                current += "\n" + piece
+            } else {
+                chunks.append(current)
+                current = piece
+            }
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
+    private static func splitOversizedUnit(_ text: String, maxChars: Int) -> [String] {
+        let delimiters: Set<Character> = ["。", "！", "？", ".", "!", "?", "；", ";", "\n"]
+        var result: [String] = []
+        var current = ""
+        var buffer = ""
+
+        func flushBuffer() {
+            let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            buffer = ""
+            guard !trimmed.isEmpty else { return }
+            if current.isEmpty {
+                if trimmed.count <= maxChars {
+                    current = trimmed
+                } else {
+                    var start = trimmed.startIndex
+                    while start < trimmed.endIndex {
+                        let end = trimmed.index(start, offsetBy: maxChars, limitedBy: trimmed.endIndex) ?? trimmed.endIndex
+                        result.append(String(trimmed[start..<end]))
+                        start = end
+                    }
+                }
+            } else if current.count + 1 + trimmed.count <= maxChars {
+                current += " " + trimmed
+            } else {
+                result.append(current)
+                current = ""
+                if trimmed.count <= maxChars {
+                    current = trimmed
+                } else {
+                    var start = trimmed.startIndex
+                    while start < trimmed.endIndex {
+                        let end = trimmed.index(start, offsetBy: maxChars, limitedBy: trimmed.endIndex) ?? trimmed.endIndex
+                        result.append(String(trimmed[start..<end]))
+                        start = end
+                    }
+                }
+            }
+        }
+
+        for ch in text {
+            buffer.append(ch)
+            if delimiters.contains(ch) {
+                flushBuffer()
+            }
+        }
+        flushBuffer()
+        if !current.isEmpty {
+            result.append(current)
+        }
+        return result
+    }
+
     static func isNoiseOrHotwordEcho(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return true }

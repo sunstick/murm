@@ -299,6 +299,279 @@ final class NativeEngine: @unchecked Sendable {
         await session.start(pcmStream: pcmStream)
         return session
     }
+
+    // MARK: - Long Recording Sessions & Post-Processing
+
+    func startLongRecordingSession(
+        pcmStream: AsyncStream<Data>,
+        silenceAutoStopSeconds: Double = 0,
+        onUpdate: @escaping @Sendable (LongRecordingUpdate) -> Void,
+        onStatus: (@Sendable (RuntimeStatusSource, String) -> Void)? = nil,
+        onSilenceAutoStop: (@Sendable () -> Void)? = nil
+    ) async throws -> LongRecordingSession {
+        try Task.checkCancellation()
+
+        let now = Date()
+        let idFormatter = DateFormatter()
+        idFormatter.locale = Locale(identifier: "en_US_POSIX")
+        idFormatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let suffix = String(UUID().uuidString.prefix(4)).lowercased()
+        let sessionID = "\(idFormatter.string(from: now))_\(suffix)"
+
+        let titleFormatter = DateFormatter()
+        titleFormatter.dateFormat = "MMM d, HH:mm"
+        let defaultTitle = "Session · \(titleFormatter.string(from: now))"
+
+        let (_, audioURL, markdownURL) = try store.prepareLongSessionDirectory(sessionID: sessionID)
+        let wavWriter = try StreamingWAVWriter(
+            url: audioURL,
+            sampleRate: config.sampleRate,
+            channels: config.channels
+        )
+
+        let record = LongRecordingRecord(
+            id: sessionID,
+            title: defaultTitle,
+            createdAt: now.timeIntervalSince1970,
+            updatedAt: now.timeIntervalSince1970,
+            durationS: 0,
+            status: "recording",
+            audioPath: audioURL.path,
+            markdownPath: markdownURL.path,
+            segments: [],
+            rawText: "",
+            cleanText: nil,
+            summaryText: nil,
+            asrModel: config.asrModelRepo,
+            llmModel: nil
+        )
+
+        await asr.beginSession()
+        var ws: URLSessionWebSocketTask?
+        do {
+            let (socket, _) = try await asr.openRealtime(
+                finalPrompt: "",
+                language: nil,
+                onStatus: { msg in onStatus?(.asr, msg) }
+            )
+            onStatus?(.asr, "")
+            ws = socket
+        } catch {
+            onStatus?(.asr, "")
+            if Task.isCancelled || error is CancellationError {
+                wavWriter.close()
+                await asr.endSession()
+                throw CancellationError()
+            }
+            // Keep recording audio to disk even if ASR cold-start/connect fails; session will auto-reconnect.
+            onStatus?(.asr, "ASR unavailable · recording audio to disk")
+        }
+
+        if Task.isCancelled {
+            ws?.cancel(with: .normalClosure, reason: nil)
+            wavWriter.close()
+            await asr.endSession()
+            throw CancellationError()
+        }
+
+        let session = LongRecordingSession(
+            config: config,
+            store: store,
+            asr: asr,
+            record: record,
+            wavWriter: wavWriter,
+            ws: ws,
+            silenceAutoStopSeconds: silenceAutoStopSeconds,
+            onUpdate: onUpdate,
+            onStatus: onStatus,
+            onSilenceAutoStop: onSilenceAutoStop
+        )
+        await session.start(pcmStream: pcmStream)
+        return session
+    }
+
+    func listLongSessionsAsync(limit: Int = 100) async -> [LongRecordingRecord] {
+        await store.listLongSessionsAsync(limit: limit)
+    }
+
+    func renameLongSessionAsync(id: String, title: String) async -> LongRecordingRecord? {
+        await store.renameLongSessionAsync(id: id, title: title)
+    }
+
+    func deleteLongSessionAsync(id: String) async -> Bool {
+        await store.deleteLongSessionAsync(id: id)
+    }
+
+    func combineLongSessionsAsync(
+        ids: [String],
+        title: String? = nil,
+        deleteOriginals: Bool = false
+    ) async throws -> LongRecordingRecord {
+        try await LongSessionCombiner.combine(
+            store: store,
+            ids: ids,
+            title: title,
+            deleteOriginals: deleteOriginals
+        )
+    }
+
+    func cleanupLongSession(
+        id: String,
+        onProgress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> LongRecordingRecord {
+        guard let record = store.getLongSession(id: id) else {
+            throw NSError(
+                domain: "MurmLongSession",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Session not found."]
+            )
+        }
+        let chunks = Prompts.chunkLongText(
+            segments: record.segments,
+            rawText: record.rawText,
+            maxChars: 550
+        )
+        guard !chunks.isEmpty else {
+            throw NSError(
+                domain: "MurmLongSession",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "No transcript text to clean."]
+            )
+        }
+
+        let dictRows = await store.listTermsAsync()
+        let llmTerms = Prompts.formatGlossaryEntries(dictRows)
+        let snippets = await store.listSnippetsAsync()
+
+        try await llm.ensureStarted(warmTerms: llmTerms) { msg in
+            if !msg.isEmpty { onProgress?(msg) }
+        }
+
+        var cleanedParts: [String] = []
+        for (index, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            onProgress?("Cleaning \(index + 1) / \(chunks.count)…")
+            let res = try await llm.cleanup(
+                rawText: chunk,
+                terms: llmTerms,
+                style: "default",
+                context: "",
+                maxTokens: 1024
+            )
+            let part = Prompts.applySnippets(res.cleanText, snippets: snippets)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !part.isEmpty {
+                cleanedParts.append(part)
+            }
+        }
+
+        let finalClean = cleanedParts.joined(separator: "\n\n")
+        let modelLabel = await llm.displayModelName
+        guard let updated = await store.updateLongSessionPostProcessAsync(
+            id: id,
+            cleanText: finalClean,
+            llmModel: modelLabel
+        ) else {
+            throw NSError(
+                domain: "MurmLongSession",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to save cleaned transcript."]
+            )
+        }
+        return updated
+    }
+
+    func summarizeLongSession(
+        id: String,
+        onProgress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> LongRecordingRecord {
+        guard let record = store.getLongSession(id: id) else {
+            throw NSError(
+                domain: "MurmLongSession",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Session not found."]
+            )
+        }
+
+        let sourceText: String
+        let sourceSegments: [TranscriptSegment]
+        if let clean = record.cleanText?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+            sourceText = clean
+            sourceSegments = []
+        } else {
+            sourceText = record.rawText
+            sourceSegments = record.segments
+        }
+
+        let chunks = Prompts.chunkLongText(
+            segments: sourceSegments,
+            rawText: sourceText,
+            maxChars: 1800
+        )
+        guard !chunks.isEmpty else {
+            throw NSError(
+                domain: "MurmLongSession",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "No transcript text to summarize."]
+            )
+        }
+
+        let dictRows = await store.listTermsAsync()
+        let llmTerms = Prompts.formatGlossaryEntries(dictRows)
+
+        try await llm.ensureStarted(warmTerms: llmTerms) { msg in
+            if !msg.isEmpty { onProgress?(msg) }
+        }
+
+        let summaryText: String
+        if chunks.count == 1 {
+            try Task.checkCancellation()
+            onProgress?("Summarizing…")
+            let res = try await llm.summarizeLongTranscript(
+                transcript: chunks[0],
+                terms: llmTerms,
+                maxTokens: 1024
+            )
+            summaryText = res.cleanText
+        } else {
+            var partials: [String] = []
+            for (index, chunk) in chunks.enumerated() {
+                try Task.checkCancellation()
+                onProgress?("Summarizing part \(index + 1) / \(chunks.count)…")
+                let res = try await llm.summarizeLongTranscript(
+                    transcript: chunk,
+                    terms: llmTerms,
+                    maxTokens: 768
+                )
+                let trimmed = res.cleanText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    partials.append(trimmed)
+                }
+            }
+            try Task.checkCancellation()
+            onProgress?("Combining summary…")
+            let combined = try await llm.reduceLongSummaries(
+                chunkSummaries: partials,
+                terms: llmTerms,
+                maxTokens: 1024
+            )
+            summaryText = combined.cleanText
+        }
+
+        let modelLabel = await llm.displayModelName
+        guard let updated = await store.updateLongSessionPostProcessAsync(
+            id: id,
+            summaryText: summaryText,
+            llmModel: modelLabel
+        ) else {
+            throw NSError(
+                domain: "MurmLongSession",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to save summary."]
+            )
+        }
+        return updated
+    }
 }
 
 // MARK: - Active Dictation Session

@@ -31,6 +31,143 @@ enum RuntimeChecks {
         mer.add(Metrics.tokens("明天四点 MLX C++"), Metrics.tokens("明天4点 MLX C++"))
         precondition(mer.errors == 0 && mer.length == 6)
         precondition(Metrics.hits(["GitHub Actions"], in: "github-actions") == 1)
-        print("Pipeline, glossary guard, snippets and metrics passed")
+
+        // Long recording: timestamp formatting, silence tracker, chunking, StreamingWAVWriter, SQLite + Markdown store
+        precondition(TranscriptSegment.formatTimestamp(0) == "00:00")
+        precondition(TranscriptSegment.formatTimestamp(75) == "01:15")
+        precondition(TranscriptSegment.formatTimestamp(3661) == "1:01:01")
+
+        var tracker = SilenceTracker(timeoutSeconds: 0.3)
+        let silentPCM = Data(repeating: 0, count: 3200) // 100ms silence
+        var loudSamples = [Int16](repeating: 4000, count: 1600)
+        let loudPCM = Data(bytes: &loudSamples, count: loudSamples.count * 2)
+        precondition(!tracker.observe(pcm16: silentPCM))
+        precondition(!tracker.observe(pcm16: silentPCM))
+        precondition(tracker.warningRemainingSeconds() == 1)
+        precondition(!tracker.observe(pcm16: loudPCM))
+        precondition(tracker.silentSeconds == 0)
+        precondition(!tracker.observe(pcm16: silentPCM))
+        precondition(!tracker.observe(pcm16: silentPCM))
+        tracker.noteSpeechActivity()
+        precondition(tracker.silentSeconds == 0)
+        precondition(!tracker.observe(pcm16: silentPCM))
+        precondition(!tracker.observe(pcm16: silentPCM))
+        precondition(tracker.observe(pcm16: silentPCM)) // 0.3s reached -> triggers auto-stop
+        var offTracker = SilenceTracker(timeoutSeconds: 0)
+        for _ in 0..<10 { precondition(!offTracker.observe(pcm16: silentPCM)) }
+        precondition(offTracker.warningRemainingSeconds() == nil)
+
+        let segs = [
+            TranscriptSegment(id: 0, startS: 0, endS: 25, text: String(repeating: "测试段落一。", count: 20)),
+            TranscriptSegment(id: 1, startS: 25, endS: 50, text: String(repeating: "测试段落二。", count: 20)),
+            TranscriptSegment(id: 2, startS: 50, endS: 75, text: String(repeating: "测试段落三。", count: 20)),
+        ]
+        let chunks = Prompts.chunkLongText(segments: segs, rawText: "", maxChars: 150)
+        precondition(chunks.count == 3 && chunks.allSatisfy { $0.count <= 150 })
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("murm-long-check-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+
+        let wavURL = tmpRoot.appendingPathComponent("stream.wav")
+        let writer = try StreamingWAVWriter(url: wavURL, sampleRate: 16_000, channels: 1, headerSyncIntervalBytes: 4000)
+        let pcmChunk = Data(repeating: 0x12, count: 3200) // 100ms
+        for _ in 0..<5 {
+            writer.append(pcmChunk)
+        }
+        writer.close()
+        let wavData = try Data(contentsOf: wavURL)
+        precondition(wavData.count == 44 + 16_000)
+        precondition(String(data: wavData.subdata(in: 0..<4), encoding: .utf8) == "RIFF")
+        let riffSize = wavData.subdata(in: 4..<8).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+        let dataSize = wavData.subdata(in: 40..<44).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+        precondition(riffSize == 36 + 16_000 && dataSize == 16_000)
+        precondition(writer.durationSeconds == 0.5)
+
+        let store = MurmStore(dbURL: tmpRoot.appendingPathComponent("murm.db"))
+        let (_, audioURL, mdURL) = try store.prepareLongSessionDirectory(sessionID: "2026-12-17_10-00-00_abcd")
+        try wavData.write(to: audioURL)
+        let rec = LongRecordingRecord(
+            id: "2026-12-17_10-00-00_abcd",
+            title: "Architecture Sync",
+            createdAt: 1_797_500_000,
+            updatedAt: 1_797_500_050,
+            durationS: 50,
+            status: "completed",
+            audioPath: audioURL.path,
+            markdownPath: mdURL.path,
+            segments: [
+                TranscriptSegment(id: 0, startS: 0, endS: 25, text: "First segment about Murm."),
+                TranscriptSegment(id: 1, startS: 25, endS: 50, text: "Second segment about MLX."),
+            ],
+            rawText: "First segment about Murm.\nSecond segment about MLX.",
+            cleanText: nil,
+            summaryText: nil,
+            asrModel: "mlx-community/Qwen3-ASR-1.7B-6bit",
+            llmModel: nil
+        )
+        await store.upsertLongSessionAsync(rec)
+        let listed = await store.listLongSessionsAsync()
+        precondition(listed.count == 1 && listed[0].title == "Architecture Sync" && listed[0].segments.count == 2)
+        let updated = await store.updateLongSessionPostProcessAsync(
+            id: rec.id,
+            cleanText: "Cleaned text here.",
+            summaryText: "### Overview\nSummary here.",
+            llmModel: "gemma-4-E4B"
+        )
+        precondition(updated?.cleanText == "Cleaned text here." && updated?.summaryText == "### Overview\nSummary here.")
+        let mdContent = try String(contentsOf: mdURL, encoding: .utf8)
+        precondition(mdContent.contains("# Architecture Sync"))
+        precondition(mdContent.contains("## Summary"))
+        precondition(mdContent.contains("## Cleaned Transcript"))
+        precondition(mdContent.contains("[00:00 - 00:25]"))
+        let renamed = await store.renameLongSessionAsync(id: rec.id, title: "Updated Title")
+        precondition(renamed?.title == "Updated Title")
+
+        // Combine sessions chronologically (audio WAV + offset timestamps)
+        let (_, audioURL2, mdURL2) = try store.prepareLongSessionDirectory(sessionID: "2026-12-17_09-00-00_early")
+        try wavData.write(to: audioURL2)
+        let earlier = LongRecordingRecord(
+            id: "2026-12-17_09-00-00_early",
+            title: "Earlier Part",
+            createdAt: 1_797_496_400, // 1 hour earlier than `rec`
+            updatedAt: 1_797_496_430,
+            durationS: 30,
+            status: "completed",
+            audioPath: audioURL2.path,
+            markdownPath: mdURL2.path,
+            segments: [
+                TranscriptSegment(id: 0, startS: 0, endS: 30, text: "Intro before main sync."),
+            ],
+            rawText: "Intro before main sync.",
+            cleanText: nil,
+            summaryText: nil,
+            asrModel: "mlx-community/Qwen3-ASR-1.7B-6bit",
+            llmModel: nil
+        )
+        await store.upsertLongSessionAsync(earlier)
+        // Pass IDs in reverse order to verify chronological sorting (earlier first, then rec)
+        let combined = try await LongSessionCombiner.combine(
+            store: store,
+            ids: [rec.id, earlier.id],
+            title: "Full Combined Sync",
+            deleteOriginals: false
+        )
+        precondition(combined.title == "Full Combined Sync")
+        precondition(combined.segments.count == 3)
+        precondition(combined.segments[0].text == "Intro before main sync.")
+        precondition(combined.segments[1].text == "First segment about Murm." && combined.segments[1].startS == 30)
+        precondition(combined.segments[2].text == "Second segment about MLX." && combined.segments[2].endS == 80)
+        precondition(combined.durationS == 80)
+        let combinedWav = try Data(contentsOf: URL(fileURLWithPath: combined.audioPath))
+        precondition(combinedWav.count == 44 + 32_000) // two 16,000-byte PCM clips merged
+
+        let deletedCombined = await store.deleteLongSessionAsync(id: combined.id)
+        let deletedEarlier = await store.deleteLongSessionAsync(id: earlier.id)
+        let deleted = await store.deleteLongSessionAsync(id: rec.id)
+        precondition(deletedCombined && deletedEarlier && deleted && !FileManager.default.fileExists(atPath: mdURL.path))
+
+        print("Pipeline, glossary guard, snippets, metrics, and long recording checks passed")
     }
 }

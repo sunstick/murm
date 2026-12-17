@@ -2,12 +2,20 @@ import AppKit
 import SwiftUI
 
 /// Non-activating bottom-center floating HUD panel (never steals focus from active app).
+@MainActor
 final class FloatingHUDWindowController {
     private var panel: NSPanel?
+    private let controller: AppController
     private let hostingView: NSHostingView<FloatingHUDView>
 
     init(controller: AppController) {
+        self.controller = controller
         self.hostingView = NSHostingView(rootView: FloatingHUDView(controller: controller))
+    }
+
+    private var shouldAcceptClicks: Bool {
+        if case .longRecording = controller.hudPhase { return true }
+        return false
     }
 
     func show() {
@@ -28,22 +36,25 @@ final class FloatingHUDWindowController {
             p.contentView = hostingView
             self.panel = p
         }
+        panel?.ignoresMouseEvents = !shouldAcceptClicks
         reposition()
         panel?.orderFrontRegardless()
     }
 
     func hide() {
+        panel?.ignoresMouseEvents = true
         panel?.orderOut(nil)
     }
 
     func reposition() {
         guard let panel else { return }
+        panel.ignoresMouseEvents = !shouldAcceptClicks
         let mouseLoc = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main
         guard let visible = screen?.visibleFrame else { return }
         let size = hostingView.fittingSize
-        let width = max(240, min(560, size.width))
-        let height = max(52, min(140, size.height))
+        let width = max(240, min(580, size.width))
+        let height = max(52, min(160, size.height))
         let x = visible.midX - width / 2.0
         let y = visible.minY + 28.0
         panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
@@ -69,6 +80,15 @@ struct FloatingHUDView: View {
                     title: title,
                     subtitle: controller.livePreview
                 )
+            case .longRecording(let isPaused):
+                longRecordingPill(isPaused: isPaused)
+            case .longFinalizing:
+                statusPill(
+                    icon: "tray.and.arrow.down.fill",
+                    color: .cyan,
+                    title: "Saving transcript…",
+                    subtitle: controller.livePreview
+                )
             case .done(let summary):
                 statusPill(
                     icon: "checkmark.circle.fill",
@@ -86,6 +106,104 @@ struct FloatingHUDView: View {
             }
         }
         .padding(6)
+    }
+
+    private func longRecordingPill(isPaused: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 9) {
+                Circle()
+                    .fill(isPaused ? Color.orange : Color.red)
+                    .frame(width: 9, height: 9)
+
+                WaveformBars(
+                    level: isPaused ? 0 : controller.audioLevel,
+                    tint: isPaused ? .orange : .red
+                )
+                .frame(width: 42, height: 18)
+
+                Text(TranscriptSegment.formatTimestamp(controller.activeLongElapsedS))
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.95))
+
+                Text(isPaused ? "Paused" : "Long Rec")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isPaused ? .orange : .white.opacity(0.72))
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Button {
+                        Task { await controller.toggleLongRecordingPause() }
+                    } label: {
+                        Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 24, height: 22)
+                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(isPaused ? "Resume recording" : "Pause recording")
+
+                    Button {
+                        controller.openLongRecordingsWindow()
+                    } label: {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 24, height: 22)
+                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open live transcript window")
+
+                    Button {
+                        Task { await controller.stopLongRecording() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("Stop")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(Color.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop and save transcript (or tap hotkey once)")
+                }
+            }
+
+            if let countdown = controller.activeLongSilenceCountdownS, !isPaused {
+                Text("Silence detected · auto-stopping in \(countdown)s")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            } else if let status = controller.warmupStatusText, !status.isEmpty {
+                Text(status)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.cyan.opacity(0.9))
+                    .lineLimit(1)
+            }
+
+            if !controller.livePreview.isEmpty {
+                Text(controller.livePreview)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(3)
+                    .truncationMode(.head)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minWidth: 320, maxWidth: 560, alignment: .leading)
+        .background(.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder((isPaused ? Color.orange : Color.red).opacity(0.4), lineWidth: 1)
+        )
     }
 
     private func recordingPill(isCommand: Bool, style: String) -> some View {

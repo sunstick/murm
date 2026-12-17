@@ -19,6 +19,7 @@ actor NativeASRSupervisor {
     private let config: MurmConfig
     private let modelStore: HFModelStore
     private let session: URLSession
+    private let wsSession: URLSession
 
     private var process: Process?
     private var stdinPipe: Pipe?
@@ -40,6 +41,14 @@ actor NativeASRSupervisor {
         cfg.timeoutIntervalForResource = 180
         cfg.connectionProxyDictionary = [:] // Never route loopback 127.0.0.1 through system proxy
         self.session = URLSession(configuration: cfg)
+
+        // Dedicated WebSocket session with 7-day resource lifetime so long recordings are
+        // never killed by URLSession's 180s HTTP resource timeout.
+        let wsCfg = URLSessionConfiguration.ephemeral
+        wsCfg.timeoutIntervalForRequest = 604_800
+        wsCfg.timeoutIntervalForResource = 604_800
+        wsCfg.connectionProxyDictionary = [:]
+        self.wsSession = URLSession(configuration: wsCfg)
     }
 
     var isRunning: Bool {
@@ -305,7 +314,7 @@ actor NativeASRSupervisor {
         let ep = try await ensureStarted(onStatus: onStatus)
         try Task.checkCancellation()
 
-        let ws = session.webSocketTask(with: ep.wsRealtimeURL)
+        let ws = wsSession.webSocketTask(with: ep.wsRealtimeURL)
         ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
 
@@ -386,7 +395,11 @@ actor NativeASRSupervisor {
         }
     }
 
-    static func sendPCM16Chunk(ws: URLSessionWebSocketTask, pcmBytes: Data) async throws {
+    static func sendPCM16Chunk(
+        ws: URLSessionWebSocketTask,
+        pcmBytes: Data,
+        timeoutSeconds: Double = 5.0
+    ) async throws {
         guard !pcmBytes.isEmpty else { return }
         let payload: [String: String] = [
             "type": "input_audio_buffer.append",
@@ -394,7 +407,59 @@ actor NativeASRSupervisor {
         ]
         let data = try JSONSerialization.data(withJSONObject: payload)
         if let str = String(data: data, encoding: .utf8) {
-            try await ws.send(.string(str))
+            try await sendTextWithTimeout(ws: ws, text: str, timeoutSeconds: timeoutSeconds)
+        }
+    }
+
+    static func sendRealtimeEvent(
+        ws: URLSessionWebSocketTask,
+        type: String,
+        timeoutSeconds: Double = 5.0
+    ) async throws {
+        let payload: [String: String] = ["type": type]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        if let str = String(data: data, encoding: .utf8) {
+            try await sendTextWithTimeout(ws: ws, text: str, timeoutSeconds: timeoutSeconds)
+        }
+    }
+
+    private static func sendTextWithTimeout(
+        ws: URLSessionWebSocketTask,
+        text: String,
+        timeoutSeconds: Double
+    ) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable (Result<Void, Error>) -> Void = { result in
+                let shouldResume = resumed.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume(with: result)
+                }
+            }
+
+            let timeoutTask = Task.detached(priority: .userInitiated) {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                ws.cancel(with: .goingAway, reason: nil)
+                finish(.failure(NSError(
+                    domain: "MurmASR",
+                    code: -13,
+                    userInfo: [NSLocalizedDescriptionKey: "WebSocket send timed out."]
+                )))
+            }
+
+            ws.send(.string(text)) { error in
+                timeoutTask.cancel()
+                if let error {
+                    finish(.failure(error))
+                } else {
+                    finish(.success(()))
+                }
+            }
         }
     }
 

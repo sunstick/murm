@@ -57,6 +57,7 @@ struct MurmConfig: Sendable {
     static var dbURL: URL { murmHome.appendingPathComponent("murm.db") }
     static var configURL: URL { murmHome.appendingPathComponent("config.json") }
     static var modelsDir: URL { murmHome.appendingPathComponent("models", isDirectory: true) }
+    static var transcriptsDir: URL { murmHome.appendingPathComponent("transcripts", isDirectory: true) }
 
     // MARK: - Load / Save (preserving unknown keys for compatibility)
 

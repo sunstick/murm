@@ -6,6 +6,7 @@ private final class MenuBarHoverState: ObservableObject {
     @Published var hoveredHistoryID: Int?
     @Published var copiedHistoryID: Int?
     @Published var hoveredDictionaryRow: Bool = false
+    @Published var hoveredTranscriptsRow: Bool = false
     @Published var hoveredRefresh: Bool = false
     @Published var hoveredCheckUpdates: Bool = false
     @Published var hoveredQuit: Bool = false
@@ -344,19 +345,58 @@ struct MenuBarView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
+                } else if controller.isLongRecording {
+                    Button {
+                        Task { await controller.stopLongRecording() }
+                    } label: {
+                        Label(
+                            "Stop · \(TranscriptSegment.formatTimestamp(controller.activeLongElapsedS))",
+                            systemImage: "stop.circle.fill"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+
+                    Button {
+                        Task { await controller.toggleLongRecordingPause() }
+                    } label: {
+                        Image(systemName: controller.isLongPaused ? "play.fill" : "pause.fill")
+                    }
+                    .controlSize(.small)
+                    .help(controller.isLongPaused ? "Resume recording" : "Pause recording")
+
+                    Button {
+                        controller.openLongRecordingsWindow()
+                    } label: {
+                        Image(systemName: "doc.text")
+                    }
+                    .controlSize(.small)
+                    .help("Open live transcript window")
+
+                    Spacer()
                 } else {
                     Button {
                         Task { await controller.toggleManualDictation() }
                     } label: {
                         Label(
-                            isRecordingNow ? "Stop & Paste" : "Dictate Now",
+                            isRecordingNow ? "Stop & Paste" : "Dictate",
                             systemImage: isRecordingNow ? "stop.circle.fill" : "mic.fill"
                         )
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(isRecordingNow ? .red : .accentColor)
                     .controlSize(.small)
-                    .disabled(isFinalizingNow)
+                    .disabled(isFinalizingNow || controller.isLongFinalizing)
+
+                    Button {
+                        Task { await controller.beginLongRecording() }
+                    } label: {
+                        Label("Long Rec", systemImage: "record.circle")
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.isDictating)
+                    .help("Start continuous long recording (or double-tap hotkey)")
 
                     Spacer()
 
@@ -462,19 +502,24 @@ struct MenuBarView: View {
 
     private var settingsSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("Hotkey")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Picker("", selection: $controller.hotkeyChoice) {
-                    ForEach(HotkeyChoice.allCases) { h in
-                        Text(h.label).tag(h)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("Hotkey")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: $controller.hotkeyChoice) {
+                        ForEach(HotkeyChoice.allCases) { h in
+                            Text(h.label).tag(h)
+                        }
                     }
+                    .labelsHidden()
+                    .frame(width: 175)
+                    .controlSize(.small)
                 }
-                .labelsHidden()
-                .frame(width: 175)
-                .controlSize(.small)
+                Text("Hold to dictate · Double-tap for long recording")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
             }
 
             HStack {
@@ -535,6 +580,22 @@ struct MenuBarView: View {
             }
 
             HStack {
+                Text("Long silence stop")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("", selection: $controller.longSilenceTimeout) {
+                    ForEach(LongSilenceTimeoutOption.allCases) { opt in
+                        Text(opt.label).tag(opt)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 175)
+                .controlSize(.small)
+                .help("Automatically stop Long Recording after sustained silence")
+            }
+
+            HStack {
                 Text("Clause-level LLM pipelining")
                     .font(.system(size: 12))
                 Spacer()
@@ -554,6 +615,44 @@ struct MenuBarView: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
             }
+
+            Button {
+                controller.openLongRecordingsWindow()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: controller.isLongRecording ? "record.circle.fill" : "doc.text")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(controller.isLongRecording ? .red : .secondary)
+                    Text("Transcripts & Sessions")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if controller.isLongRecording {
+                        Text(TranscriptSegment.formatTimestamp(controller.activeLongElapsedS))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.red)
+                    } else {
+                        Text("\(controller.longSessions.count)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(hover.hoveredTranscriptsRow ? Color.primary.opacity(0.08) : Color.primary.opacity(0.035))
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hover.hoveredTranscriptsRow = $0 }
 
             // Full-width native settings row instead of half-width gray button
             Button {

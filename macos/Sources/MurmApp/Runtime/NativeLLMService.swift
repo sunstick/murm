@@ -498,6 +498,56 @@ actor NativeLLMService {
         )
     }
 
+    func summarizeLongTranscript(
+        transcript: String,
+        terms: [String],
+        maxTokens: Int = 1024
+    ) async throws -> LLMCleanupResult {
+        inFlightRequests += 1
+        defer {
+            inFlightRequests = max(0, inFlightRequests - 1)
+            lastUsedAt = Date()
+        }
+
+        try await ensureStarted()
+        let msgs = Prompts.buildLongSummaryMessages(transcript: transcript, terms: terms)
+        let res = try await sendChatCompletion(messages: msgs, maxTokens: maxTokens)
+        let cleaned = Prompts.deterministicCleanup(res.content)
+        return LLMCleanupResult(
+            cleanText: cleaned,
+            totalMS: res.totalMS,
+            ttftMS: res.ttftMS,
+            tps: res.tps,
+            cachedPrefixTokens: res.cachedPrefixTokens,
+            prefixCacheHit: res.prefixCacheHit
+        )
+    }
+
+    func reduceLongSummaries(
+        chunkSummaries: [String],
+        terms: [String],
+        maxTokens: Int = 1024
+    ) async throws -> LLMCleanupResult {
+        inFlightRequests += 1
+        defer {
+            inFlightRequests = max(0, inFlightRequests - 1)
+            lastUsedAt = Date()
+        }
+
+        try await ensureStarted()
+        let msgs = Prompts.buildLongSummaryReduceMessages(chunkSummaries: chunkSummaries, terms: terms)
+        let res = try await sendChatCompletion(messages: msgs, maxTokens: maxTokens)
+        let cleaned = Prompts.deterministicCleanup(res.content)
+        return LLMCleanupResult(
+            cleanText: cleaned,
+            totalMS: res.totalMS,
+            ttftMS: res.ttftMS,
+            tps: res.tps,
+            cachedPrefixTokens: res.cachedPrefixTokens,
+            prefixCacheHit: res.prefixCacheHit
+        )
+    }
+
     // MARK: - OpenAI-Compatible `/v1/chat/completions` Client
 
     private struct RawCompletionResponse {
