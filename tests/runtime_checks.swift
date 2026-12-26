@@ -27,6 +27,31 @@ enum RuntimeChecks {
         precondition(n == 2)
         let result = try await pipeline.finalize(first + "第二，接上后处理。")
         precondition(result.timings["reused_clauses"] as? Int == 2 && result.cleanText.contains("第二"))
+
+        // A corrected final transcript must take precedence over stale preview cleanup.
+        for (preview, final, reuse) in [
+            ("我们明天下午三点在会议室见。", "我们明天下午四点在会议室见。", 0),
+            ("我确认这个版本可以上线了。", "我确认这个版本不可以上线了。", 0),
+            ("请把金额改成 15 元然后保存。", "请把金额改成 1.5 元然后保存。", 0),
+            ("请把版本更新到 1.25 然后重启。", "请把版本更新到 1.26 然后重启。", 0),
+            ("Please send this email to Alice today.", "Please send this email to Alex today.", 0),
+            ("这次发布请保留参数 --watch。", "这次发布请保留参数 watch。", 0),
+            ("我们明天下午三点在会议室见。", "我们明天下午三点在会议室见。不对，是四点。", 0),
+            ("我们这周决定在周五发布新版本。", "我们这周决定在周五发布新版本。", 1),
+            ("今天晚上六点要去机场接人。", "今天晚上六点要去机场接人。下一步再订机票。", 1),
+            ("第一件事先确认版本信息。第二件事联系小王安排上线。",
+             "第一件事先确认版本信息。 第二件事联系小李安排上线。", 1),
+        ] {
+            let trial = ClausePipeline(cleanupFn: {
+                LLMCleanupResult(cleanText: $0, totalMS: 0, ttftMS: 0, tps: 0,
+                                 cachedPrefixTokens: 0, prefixCacheHit: false)
+            })
+            let locked = await trial.onPreview(preview, segmentIsFinal: true)
+            precondition(locked > 0)
+            let output = try await trial.finalize(final)
+            precondition(output.timings["reused_clauses"] as? Int == reuse)
+            precondition(output.cleanText == final.replacingOccurrences(of: "。 ", with: "。"))
+        }
         var mer = Metrics()
         mer.add(Metrics.tokens("明天四点 MLX C++"), Metrics.tokens("明天4点 MLX C++"))
         precondition(mer.errors == 0 && mer.length == 6)

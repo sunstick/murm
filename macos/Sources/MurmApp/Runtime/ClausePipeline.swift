@@ -22,9 +22,6 @@ actor ClausePipeline {
     private static let sentenceRegex = try! NSRegularExpression(
         pattern: #"[^。？！?!\n]+(?:[。？！?!]+|(?<![0-9])\.(?=\s|$|[A-Z\u4e00-\u9fff]))"#
     )
-    private static let normStripRegex = try! NSRegularExpression(
-        pattern: #"[\s,，、。？！?!.:：;；\-—"'“”‘’()（）]+"#
-    )
     private static let selfCorrectTailRegex = try! NSRegularExpression(
         pattern: #"(?:不对|错了|重来|wait\s+no|actually|sorry)"#,
         options: [.caseInsensitive]
@@ -212,85 +209,17 @@ actor ClausePipeline {
         return (sentences, tail)
     }
 
-    private static func normalizeForMatch(_ s: String) -> String {
-        let r = NSRange(s.startIndex..., in: s)
-        return normStripRegex.stringByReplacingMatches(in: s, range: r, withTemplate: "").lowercased()
-    }
-
+    /// Only reuse a pipelined clause when the finalized transcript matches the exact
+    /// preview clause sent to the LLM (skipping inter-clause whitespace). A single changed
+    /// digit, decimal point, negation, or name must force re-cleanup from that clause onward.
     private static func alignClausePrefix(
         finalText: String,
         startIndex: String.Index,
-        rawClause: String,
-        minRatio: Double = 0.78
+        rawClause: String
     ) -> String.Index? {
-        let remaining = String(finalText[startIndex...])
-        guard !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-
-        let targetNorm = normalizeForMatch(rawClause)
-        guard !targetNorm.isEmpty else { return startIndex }
-
-        var cutOffsets = Set<Int>()
-        let remNSRange = NSRange(remaining.startIndex..., in: remaining)
-        for m in sentenceRegex.matches(in: remaining, range: remNSRange) {
-            if let r = Range(m.range, in: remaining) {
-                cutOffsets.insert(remaining.distance(from: remaining.startIndex, to: r.upperBound))
-            }
-        }
-        let approxLen = rawClause.count
-        for delta in [-6, -3, 0, 3, 6] {
-            let c = approxLen + delta
-            if c >= 1 && c <= remaining.count {
-                cutOffsets.insert(c)
-            }
-        }
-        cutOffsets.insert(remaining.count)
-
-        var bestOffset: Int?
-        var bestRatio = 0.0
-
-        for cut in cutOffsets.sorted() {
-            let endIdx = remaining.index(remaining.startIndex, offsetBy: cut)
-            let cand = String(remaining[..<endIdx])
-            let candNorm = normalizeForMatch(cand)
-            guard !candNorm.isEmpty else { continue }
-
-            let lenRatio = Double(min(candNorm.count, targetNorm.count)) / Double(max(candNorm.count, targetNorm.count))
-            if lenRatio < 0.65 { continue }
-
-            let ratio = similarityRatio(candNorm, targetNorm)
-            if ratio > bestRatio {
-                bestRatio = ratio
-                bestOffset = cut
-            }
-        }
-
-        if let bestOffset, bestRatio >= minRatio {
-            return finalText.index(startIndex, offsetBy: bestOffset)
-        }
-        return nil
-    }
-
-    /// Character-level normalized Levenshtein similarity in [0, 1].
-    private static func similarityRatio(_ a: String, _ b: String) -> Double {
-        let arrA = Array(a)
-        let arrB = Array(b)
-        let m = arrA.count
-        let n = arrB.count
-        if m == 0 && n == 0 { return 1.0 }
-        if m == 0 || n == 0 { return 0.0 }
-
-        var prev = Array(0...n)
-        var curr = Array(repeating: 0, count: n + 1)
-        for i in 1...m {
-            curr[0] = i
-            for j in 1...n {
-                let cost = arrA[i - 1] == arrB[j - 1] ? 0 : 1
-                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
-            }
-            swap(&prev, &curr)
-        }
-        let dist = prev[n]
-        return 1.0 - (Double(dist) / Double(max(m, n)))
+        let rest = finalText[startIndex...].drop(while: { $0.isWhitespace })
+        guard !rawClause.isEmpty, rest.hasPrefix(rawClause) else { return nil }
+        return rest.index(rest.startIndex, offsetBy: rawClause.count)
     }
 
     private static func joinCleanedClauses(_ clauses: [String]) -> String {
