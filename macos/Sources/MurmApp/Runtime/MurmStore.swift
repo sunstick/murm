@@ -687,18 +687,109 @@ final class MurmStore: @unchecked Sendable {
         return (folder, audioURL, markdownURL)
     }
 
-    func upsertLongSession(_ record: LongRecordingRecord) {
+    @discardableResult
+    func upsertLongSession(_ record: LongRecordingRecord) -> Bool {
         queue.sync {
-            guard let db else { return }
-            upsertLongSessionLocked(db, record: record)
+            guard let db else { return false }
+            do {
+                try upsertLongSessionTransactionalLocked(db, record: record)
+                return true
+            } catch {
+                NSLog("Murm: failed to persist long session %@: %@", record.id, error.localizedDescription)
+                return false
+            }
         }
     }
 
-    func upsertLongSessionAsync(_ record: LongRecordingRecord) async {
+    @discardableResult
+    func upsertLongSessionAsync(_ record: LongRecordingRecord) async -> Bool {
         await withCheckedContinuation { cont in
             queue.async { [weak self] in
-                if let self, let db = self.db {
-                    self.upsertLongSessionLocked(db, record: record)
+                guard let self, let db = self.db else {
+                    cont.resume(returning: false)
+                    return
+                }
+                do {
+                    try self.upsertLongSessionTransactionalLocked(db, record: record)
+                    cont.resume(returning: true)
+                } catch {
+                    NSLog("Murm: failed to persist long session %@: %@", record.id, error.localizedDescription)
+                    cont.resume(returning: false)
+                }
+            }
+        }
+    }
+
+    private func upsertLongSessionTransactionalLocked(_ db: OpaquePointer, record: LongRecordingRecord) throws {
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION", nil, nil, nil) == SQLITE_OK else {
+            throw sqliteErrorLocked(db, context: "begin upsert transaction")
+        }
+        do {
+            try upsertLongSessionLocked(db, record: record)
+            guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+                throw sqliteErrorLocked(db, context: "commit upsert transaction")
+            }
+        } catch {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    /// Atomically inserts a combined session (SQLite + Markdown) and optionally deletes
+    /// original rows inside a single SQLite transaction. Original files on disk are ONLY
+    /// removed after the transaction commits cleanly.
+    func commitCombinedLongSessionAsync(
+        combined: LongRecordingRecord,
+        deleteOriginalIDs: [String]
+    ) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async { [weak self] in
+                guard let self, let db = self.db else {
+                    cont.resume(throwing: NSError(
+                        domain: "MurmStore",
+                        code: 10,
+                        userInfo: [NSLocalizedDescriptionKey: "Database unavailable."]
+                    ))
+                    return
+                }
+                guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION", nil, nil, nil) == SQLITE_OK else {
+                    cont.resume(throwing: self.sqliteErrorLocked(db, context: "begin combine transaction"))
+                    return
+                }
+                var originalsToRemove: [LongRecordingRecord] = []
+                do {
+                    try self.upsertLongSessionLocked(db, record: combined)
+
+                    if !deleteOriginalIDs.isEmpty {
+                        let sql = "DELETE FROM long_sessions WHERE id = ?"
+                        for origID in deleteOriginalIDs {
+                            if let existing = self.getLongSessionLocked(db, id: origID) {
+                                originalsToRemove.append(existing)
+                            }
+                            var stmt: OpaquePointer?
+                            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                                throw self.sqliteErrorLocked(db, context: "prepare delete original \(origID)")
+                            }
+                            defer { sqlite3_finalize(stmt) }
+                            sqlite3_bind_text(stmt, 1, origID, -1, Self.SQLITE_TRANSIENT)
+                            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                                throw self.sqliteErrorLocked(db, context: "delete original \(origID)")
+                            }
+                        }
+                    }
+
+                    guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+                        throw self.sqliteErrorLocked(db, context: "commit combine transaction")
+                    }
+                } catch {
+                    sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                    cont.resume(throwing: error)
+                    return
+                }
+
+                // Transaction committed cleanly; now safe to delete original folders on disk.
+                for orig in originalsToRemove {
+                    self.removeLongSessionFilesLocked(orig)
                 }
                 cont.resume()
             }
@@ -735,8 +826,13 @@ final class MurmStore: @unchecked Sendable {
                 }
                 record.title = trimmed
                 record.updatedAt = Date().timeIntervalSince1970
-                self.upsertLongSessionLocked(db, record: record)
-                cont.resume(returning: record)
+                do {
+                    try self.upsertLongSessionTransactionalLocked(db, record: record)
+                    cont.resume(returning: record)
+                } catch {
+                    NSLog("Murm: rename long session failed: %@", error.localizedDescription)
+                    cont.resume(returning: nil)
+                }
             }
         }
     }
@@ -757,8 +853,13 @@ final class MurmStore: @unchecked Sendable {
                 if let summaryText { record.summaryText = summaryText }
                 if let llmModel, !llmModel.isEmpty { record.llmModel = llmModel }
                 record.updatedAt = Date().timeIntervalSince1970
-                self.upsertLongSessionLocked(db, record: record)
-                cont.resume(returning: record)
+                do {
+                    try self.upsertLongSessionTransactionalLocked(db, record: record)
+                    cont.resume(returning: record)
+                } catch {
+                    NSLog("Murm: update long session post-process failed: %@", error.localizedDescription)
+                    cont.resume(returning: nil)
+                }
             }
         }
     }
@@ -774,13 +875,20 @@ final class MurmStore: @unchecked Sendable {
                 let sql = "DELETE FROM long_sessions WHERE id = ?"
                 var stmt: OpaquePointer?
                 guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                    NSLog("Murm: delete long session prepare failed: %@", self.sqliteErrorLocked(db, context: "prepare delete").localizedDescription)
                     cont.resume(returning: false)
                     return
                 }
                 defer { sqlite3_finalize(stmt) }
                 sqlite3_bind_text(stmt, 1, id, -1, Self.SQLITE_TRANSIENT)
-                let deleted = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0
-                if let existing {
+                let rc = sqlite3_step(stmt)
+                if rc != SQLITE_DONE {
+                    NSLog("Murm: delete long session %@ failed: %@", id, self.sqliteErrorLocked(db, context: "delete").localizedDescription)
+                    cont.resume(returning: false)
+                    return
+                }
+                let deleted = sqlite3_changes(db) > 0
+                if deleted, let existing {
                     self.removeLongSessionFilesLocked(existing)
                 }
                 cont.resume(returning: deleted)
@@ -788,7 +896,17 @@ final class MurmStore: @unchecked Sendable {
         }
     }
 
-    private func upsertLongSessionLocked(_ db: OpaquePointer, record: LongRecordingRecord) {
+    private func sqliteErrorLocked(_ db: OpaquePointer, context: String) -> NSError {
+        let code = Int(sqlite3_errcode(db))
+        let msg = sqlite3_errmsg(db).map { String(cString: $0) } ?? "SQLite error \(code)"
+        return NSError(
+            domain: "MurmStore",
+            code: code,
+            userInfo: [NSLocalizedDescriptionKey: "SQLite \(context) failed: \(msg)"]
+        )
+    }
+
+    private func upsertLongSessionLocked(_ db: OpaquePointer, record: LongRecordingRecord) throws {
         let segJSON: String = {
             if let data = try? JSONEncoder().encode(record.segments),
                let str = String(data: data, encoding: .utf8)
@@ -818,7 +936,9 @@ final class MurmStore: @unchecked Sendable {
             llm_model = excluded.llm_model
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw sqliteErrorLocked(db, context: "prepare upsert long_sessions")
+        }
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, record.id, -1, Self.SQLITE_TRANSIENT)
@@ -847,25 +967,28 @@ final class MurmStore: @unchecked Sendable {
         } else {
             sqlite3_bind_null(stmt, 14)
         }
-        _ = sqlite3_step(stmt)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw sqliteErrorLocked(db, context: "upsert long_sessions")
+        }
 
-        writeLongSessionMarkdownLocked(record)
+        try writeLongSessionMarkdownLocked(record)
     }
 
-    private func writeLongSessionMarkdownLocked(_ record: LongRecordingRecord) {
+    private func writeLongSessionMarkdownLocked(_ record: LongRecordingRecord) throws {
         let mdURL = URL(fileURLWithPath: record.markdownPath)
         let folder = mdURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let data = record.renderMarkdown().data(using: .utf8) {
-            try? data.write(to: mdURL, options: .atomic)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard let data = record.renderMarkdown().data(using: .utf8) else {
+            throw CocoaError(.fileWriteInapplicableStringEncoding)
         }
+        try data.write(to: mdURL, options: .atomic)
     }
 
     private func removeLongSessionFilesLocked(_ record: LongRecordingRecord) {
         let rootPath = transcriptsRootURL.resolvingSymlinksInPath().path
         let folder = URL(fileURLWithPath: record.markdownPath).deletingLastPathComponent()
-        let resolvedFolder = folder.resolvingSymlinksInPath().path
-        guard resolvedFolder.hasPrefix(rootPath + "/"), folder.lastPathComponent == record.id else {
+        let parentPath = folder.deletingLastPathComponent().resolvingSymlinksInPath().path
+        guard parentPath == rootPath, folder.lastPathComponent == record.id else {
             return
         }
         try? FileManager.default.removeItem(at: folder)

@@ -67,6 +67,7 @@ final class AppController: ObservableObject {
 
     // Live UI & status state
     @Published var hudPhase: HUDPhase = .hidden
+    @Published var hudBannerNotice: (text: String, isError: Bool)?
     @Published var livePreview: String = ""
     @Published var audioLevel: Float = 0.0
     @Published var pipelinedClauses: Int = 0
@@ -84,6 +85,7 @@ final class AppController: ObservableObject {
     @Published var isLongRecording: Bool = false
     @Published var isLongPaused: Bool = false
     @Published var isLongFinalizing: Bool = false
+    @Published var isTogglingLongPause: Bool = false
     @Published var longPostProcessStatusByID: [String: String] = [:]
     @Published var selectedLongSessionID: String?
     @Published var hasMicPermission: Bool = false
@@ -102,8 +104,11 @@ final class AppController: ObservableObject {
     private lazy var longRecordingsWindow = LongRecordingsWindowController(controller: self)
 
     // Synchronous FIFO sink written directly from AudioCapture's serial pcmQueue (no MainActor hop,
-    // no actor reentrancy reordering).
-    private let pcmSinkLock = OSAllocatedUnfairLock<AsyncStream<Data>.Continuation?>(initialState: nil)
+    // no actor reentrancy reordering). Monotonic `id` ensures a stale cancelled session (e.g. Tap 1
+    // of a double-tap) can never close a newer session's stream.
+    private let pcmSinkLock = OSAllocatedUnfairLock<(id: UInt64, cont: AsyncStream<Data>.Continuation?)>(
+        initialState: (0, nil)
+    )
 
     private var activeSession: NativeDictationSession?
     private var sessionStartTask: Task<NativeDictationSession, Error>?
@@ -111,6 +116,12 @@ final class AppController: ObservableObject {
     private var activeLongSession: LongRecordingSession?
     private var longSessionStartTask: Task<LongRecordingSession, Error>?
     private var longSessionGenID: UInt64 = 0
+    private var activeAudioOwnerID: UInt64 = 0
+    private var activeDictationSinkID: UInt64?
+    private var activeDictationAudioOwnerID: UInt64?
+    private var activeLongSinkID: UInt64?
+    private var isStartingLongRecording: Bool = false
+    private var isOpeningLongMic: Bool = false
     private var activeMode: String = "raw"
     private var activeStyle: String = "default"
     private var activeSelectedText: String = ""
@@ -120,6 +131,7 @@ final class AppController: ObservableObject {
     private var isFinalizing = false
     private var dictationSessionID: UInt64 = 0
     private var hideToastTask: Task<Void, Never>?
+    private var hideBannerTask: Task<Void, Never>?
     private var pollTimer: Timer?
 
     // Scoped status slots so ASR and background LLM warmup never wipe each other's messages.
@@ -246,25 +258,58 @@ final class AppController: ObservableObject {
             }
         }
         // Yield directly from AudioCapture's serial pcmQueue into the FIFO AsyncStream so chunks
-        // arrive in exact chronological order with zero MainActor scheduling overhead.
-        audio.onPCMChunk = { [weak self] pcm in
+        // arrive in exact chronological order with zero MainActor scheduling overhead. Every chunk
+        // carries its CaptureSession token so stale callbacks can never leak into a new session.
+        audio.onPCMChunk = { [weak self] pcm, token in
             guard let self, !pcm.isEmpty else { return }
-            self.pcmSinkLock.withLock { cont in
-                _ = cont?.yield(pcm)
+            self.pcmSinkLock.withLock { state in
+                guard state.id == token else { return }
+                _ = state.cont?.yield(pcm)
             }
         }
     }
 
-    private func finishPCMSink(trailingChunk: Data?) {
+    private func claimAudioOwner() -> UInt64 {
+        activeAudioOwnerID &+= 1
+        return activeAudioOwnerID
+    }
+
+    private func stopAudioIfOwned(by ownerID: UInt64?) {
+        guard let ownerID, activeAudioOwnerID == ownerID else { return }
+        audio.stop()
+    }
+
+    private func installPCMSink() -> (stream: AsyncStream<Data>, sinkID: UInt64) {
+        let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(6000))
+        let (oldCont, newID) = pcmSinkLock.withLock { state -> (AsyncStream<Data>.Continuation?, UInt64) in
+            let old = state.cont
+            state.id &+= 1
+            state.cont = continuation
+            return (old, state.id)
+        }
+        oldCont?.finish()
+        return (stream, newID)
+    }
+
+    private func finishPCMSink(sinkID: UInt64? = nil, trailingChunk: Data?) {
         let cont = pcmSinkLock.withLock { state -> AsyncStream<Data>.Continuation? in
-            let current = state
-            state = nil
+            if let sinkID, state.id != sinkID {
+                return nil
+            }
+            let current = state.cont
+            state.cont = nil
             return current
         }
         if let trailingChunk, !trailingChunk.isEmpty {
             _ = cont?.yield(trailingChunk)
         }
         cont?.finish()
+    }
+
+    private func clearHUDNotice() {
+        hideBannerTask?.cancel()
+        hideBannerTask = nil
+        hudBannerNotice = nil
     }
 
     private func updateWarmupStatusText() {
@@ -411,9 +456,10 @@ final class AppController: ObservableObject {
     }
 
     func beginDictation(isCommand: Bool) async {
-        guard !isRecording, !isFinalizing, !isLongRecording, !isLongFinalizing else { return }
+        guard !isRecording, !isFinalizing, !isLongRecording, !isLongFinalizing, !isStartingLongRecording else { return }
         CrashDiagnostics.breadcrumb("beginDictation.start")
         hideToastTask?.cancel()
+        clearHUDNotice()
         lastError = nil
 
         if !ContextAndPaste.microphoneAuthorized() {
@@ -456,43 +502,45 @@ final class AppController: ObservableObject {
 
         // Install a fresh FIFO AsyncStream sink before opening the mic so the very first PCM
         // chunk is captured in strict chronological order even while ASR cold-starts.
-        let (pcmStream, pcmContinuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(6000))
-        let previousCont = pcmSinkLock.withLock { state -> AsyncStream<Data>.Continuation? in
-            let old = state
-            state = pcmContinuation
-            return old
-        }
-        previousCont?.finish()
+        let (pcmStream, sinkID) = installPCMSink()
+        let audioOwnerID = claimAudioOwner()
+        activeDictationSinkID = sinkID
+        activeDictationAudioOwnerID = audioOwnerID
 
         isRecording = true
         hudPhase = .recording(isCommand: effectiveMode == "command", style: resolvedStyle)
         hud.show()
 
         do {
-            try await audio.startAsync()
+            try await audio.startAsync(sessionToken: sinkID)
         } catch is CancellationError {
-            finishPCMSink(trailingChunk: nil)
+            finishPCMSink(sinkID: sinkID, trailingChunk: nil)
             if self.dictationSessionID == sessionID && self.isRecording {
                 isRecording = false
+                activeDictationSinkID = nil
+                activeDictationAudioOwnerID = nil
                 hotkeyManager.resetSessionState()
                 hudPhase = .hidden
                 hud.hide()
             }
             return
         } catch {
-            finishPCMSink(trailingChunk: nil)
+            finishPCMSink(sinkID: sinkID, trailingChunk: nil)
             if self.dictationSessionID == sessionID && self.isRecording {
                 isRecording = false
+                activeDictationSinkID = nil
+                activeDictationAudioOwnerID = nil
                 hotkeyManager.resetSessionState()
                 showErrorToast(error.localizedDescription)
             }
             return
         }
 
-        // If user already released or cancelled while mic was opening, bail cleanly.
+        // If user already released or cancelled while mic was opening, bail cleanly without
+        // disturbing any newer session (such as Tap 2 starting Long Recording).
         guard self.dictationSessionID == sessionID, self.isRecording else {
-            audio.stop()
-            finishPCMSink(trailingChunk: nil)
+            stopAudioIfOwned(by: audioOwnerID)
+            finishPCMSink(sinkID: sinkID, trailingChunk: nil)
             return
         }
 
@@ -546,8 +594,10 @@ final class AppController: ObservableObject {
         } catch is CancellationError {
             if self.dictationSessionID == sessionID && self.isRecording {
                 self.sessionStartTask = nil
-                self.finishPCMSink(trailingChunk: nil)
-                self.audio.stop()
+                self.finishPCMSink(sinkID: sinkID, trailingChunk: nil)
+                self.stopAudioIfOwned(by: audioOwnerID)
+                self.activeDictationSinkID = nil
+                self.activeDictationAudioOwnerID = nil
                 self.isRecording = false
                 self.clearDictationStatusText()
                 self.hotkeyManager.resetSessionState()
@@ -557,8 +607,10 @@ final class AppController: ObservableObject {
         } catch {
             if self.dictationSessionID == sessionID && self.isRecording {
                 self.sessionStartTask = nil
-                self.finishPCMSink(trailingChunk: nil)
-                self.audio.stop()
+                self.finishPCMSink(sinkID: sinkID, trailingChunk: nil)
+                self.stopAudioIfOwned(by: audioOwnerID)
+                self.activeDictationSinkID = nil
+                self.activeDictationAudioOwnerID = nil
                 self.isRecording = false
                 self.clearDictationStatusText()
                 self.hotkeyManager.resetSessionState()
@@ -571,6 +623,9 @@ final class AppController: ObservableObject {
         guard isRecording else { return }
         CrashDiagnostics.breadcrumb("commitDictation.start")
         let sessionID = dictationSessionID
+        let sinkID = activeDictationSinkID
+        activeDictationSinkID = nil
+        activeDictationAudioOwnerID = nil
         isRecording = false
         isFinalizing = true
         hotkeyManager.resetSessionState()
@@ -582,7 +637,7 @@ final class AppController: ObservableObject {
         CrashDiagnostics.breadcrumb("commitDictation.audioStop")
         let finalTail = await audio.stopAndDrainTailAsync()
         guard dictationSessionID == sessionID else { return }
-        finishPCMSink(trailingChunk: finalTail)
+        finishPCMSink(sinkID: sinkID, trailingChunk: finalTail)
         CrashDiagnostics.breadcrumb("commitDictation.awaitSession")
 
         // Obtain the session, awaiting cold startup / model download if still in progress
@@ -681,12 +736,19 @@ final class AppController: ObservableObject {
         guard isRecording || isFinalizing || activeSession != nil || sessionStartTask != nil || activeCommitTask != nil else {
             return
         }
+        let sinkID = activeDictationSinkID
+        let audioOwnerID = activeDictationAudioOwnerID
+        activeDictationSinkID = nil
+        activeDictationAudioOwnerID = nil
         dictationSessionID &+= 1
+        let cancelledSessionID = dictationSessionID
         isRecording = false
         isFinalizing = false
         hotkeyManager.resetSessionState()
-        audio.stop()
-        finishPCMSink(trailingChunk: nil)
+        stopAudioIfOwned(by: audioOwnerID)
+        if let sinkID {
+            finishPCMSink(sinkID: sinkID, trailingChunk: nil)
+        }
         sessionStartTask?.cancel()
         sessionStartTask = nil
         activeCommitTask?.cancel()
@@ -696,17 +758,37 @@ final class AppController: ObservableObject {
             activeSession = nil
             await sess.cancel()
         }
-        hudPhase = .hidden
-        hud.hide()
+        if self.dictationSessionID == cancelledSessionID
+            && !isRecording && !isFinalizing && !isLongRecording && !isLongFinalizing
+        {
+            clearHUDNotice()
+            hudPhase = .hidden
+            hud.hide()
+        }
     }
 
     private func showDoneToast(_ summary: String) {
+        if isDictating {
+            // Never replace or hide an active recording/finalizing HUD with a transient toast.
+            hudBannerNotice = (text: summary, isError: false)
+            hud.reposition()
+            hideBannerTask?.cancel()
+            hideBannerTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard !Task.isCancelled else { return }
+                self.hudBannerNotice = nil
+                if self.hudPhase != .hidden {
+                    self.hud.reposition()
+                }
+            }
+            return
+        }
         hudPhase = .done(summary: summary)
         hud.show()
         hideToastTask?.cancel()
         hideToastTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 950_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !self.isDictating else { return }
             self.hudPhase = .hidden
             self.hud.hide()
         }
@@ -714,12 +796,26 @@ final class AppController: ObservableObject {
 
     private func showErrorToast(_ message: String) {
         lastError = message
+        if isDictating {
+            hudBannerNotice = (text: message, isError: true)
+            hud.reposition()
+            hideBannerTask?.cancel()
+            hideBannerTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_600_000_000)
+                guard !Task.isCancelled else { return }
+                self.hudBannerNotice = nil
+                if self.hudPhase != .hidden {
+                    self.hud.reposition()
+                }
+            }
+            return
+        }
         hudPhase = .error(message: message)
         hud.show()
         hideToastTask?.cancel()
         hideToastTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_600_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !self.isDictating else { return }
             self.hudPhase = .hidden
             self.hud.hide()
         }
@@ -757,14 +853,20 @@ final class AppController: ObservableObject {
     }
 
     func beginLongRecording() async {
-        guard !isLongRecording, !isLongFinalizing else { return }
+        guard !isLongRecording, !isLongFinalizing, !isStartingLongRecording else { return }
+        isStartingLongRecording = true
+        defer { isStartingLongRecording = false }
+
         // If Tap 1 of a double-tap briefly started/committed a short dictation, cancel it cleanly.
-        if isRecording || isFinalizing {
+        if isRecording || isFinalizing || activeSession != nil || sessionStartTask != nil || activeCommitTask != nil {
             await cancelDictation()
         }
+        // Re-check after awaiting `cancelDictation()` in case another session started concurrently.
+        guard !isLongRecording, !isLongFinalizing, !isRecording, !isFinalizing else { return }
 
         CrashDiagnostics.breadcrumb("beginLongRecording.start")
         hideToastTask?.cancel()
+        clearHUDNotice()
         lastError = nil
 
         if !ContextAndPaste.microphoneAuthorized() {
@@ -792,13 +894,10 @@ final class AppController: ObservableObject {
         audioLevel = 0
         clearDictationStatusText()
 
-        let (pcmStream, pcmContinuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(6000))
-        let previousCont = pcmSinkLock.withLock { state -> AsyncStream<Data>.Continuation? in
-            let old = state
-            state = pcmContinuation
-            return old
-        }
-        previousCont?.finish()
+        let (pcmStream, sinkID) = installPCMSink()
+        let audioOwnerID = claimAudioOwner()
+        activeLongSinkID = sinkID
+        clearHUDNotice()
 
         isLongRecording = true
         isLongPaused = false
@@ -810,23 +909,29 @@ final class AppController: ObservableObject {
             playStartCue()
         }
 
+        isOpeningLongMic = true
         do {
-            try await audio.startAsync()
+            try await audio.startAsync(sessionToken: sinkID)
+            isOpeningLongMic = false
         } catch is CancellationError {
-            finishPCMSink(trailingChunk: nil)
+            isOpeningLongMic = false
+            finishPCMSink(sinkID: sinkID, trailingChunk: nil)
             if self.longSessionGenID == genID && self.isLongRecording {
                 self.isLongRecording = false
                 self.isLongPaused = false
+                self.activeLongSinkID = nil
                 self.hotkeyManager.isLongRecordingMode = false
                 self.hudPhase = .hidden
                 self.hud.hide()
             }
             return
         } catch {
-            finishPCMSink(trailingChunk: nil)
+            isOpeningLongMic = false
+            finishPCMSink(sinkID: sinkID, trailingChunk: nil)
             if self.longSessionGenID == genID && self.isLongRecording {
                 self.isLongRecording = false
                 self.isLongPaused = false
+                self.activeLongSinkID = nil
                 self.hotkeyManager.isLongRecordingMode = false
                 self.showErrorToast(error.localizedDescription)
             }
@@ -834,8 +939,8 @@ final class AppController: ObservableObject {
         }
 
         guard self.longSessionGenID == genID, self.isLongRecording else {
-            audio.stop()
-            finishPCMSink(trailingChunk: nil)
+            stopAudioIfOwned(by: audioOwnerID)
+            finishPCMSink(sinkID: sinkID, trailingChunk: nil)
             return
         }
 
@@ -843,7 +948,10 @@ final class AppController: ObservableObject {
         let silenceTimeoutS = longSilenceTimeout.seconds
         let onUpdate: @Sendable (LongRecordingUpdate) -> Void = { [weak self] update in
             Task { @MainActor in
-                guard let self, self.longSessionGenID == genID else { return }
+                guard let self,
+                      self.longSessionGenID == genID,
+                      self.isLongRecording || self.isLongFinalizing
+                else { return }
                 self.activeLongSessionRecord = update.record
                 self.activeLongPartialText = update.livePartialText
                 self.activeLongElapsedS = update.elapsedSeconds
@@ -899,14 +1007,18 @@ final class AppController: ObservableObject {
             if self.isLongRecording {
                 self.activeLongSession = sess
                 self.longSessionStartTask = nil
+                if self.isLongPaused {
+                    await sess.pause()
+                }
                 let rec = await sess.currentRecord()
                 self.selectedLongSessionID = rec.id
             }
         } catch is CancellationError {
             if self.longSessionGenID == genID && self.isLongRecording {
                 self.longSessionStartTask = nil
-                self.finishPCMSink(trailingChunk: nil)
-                self.audio.stop()
+                self.finishPCMSink(sinkID: sinkID, trailingChunk: nil)
+                self.stopAudioIfOwned(by: audioOwnerID)
+                self.activeLongSinkID = nil
                 self.isLongRecording = false
                 self.isLongPaused = false
                 self.hotkeyManager.isLongRecordingMode = false
@@ -917,8 +1029,9 @@ final class AppController: ObservableObject {
         } catch {
             if self.longSessionGenID == genID && self.isLongRecording {
                 self.longSessionStartTask = nil
-                self.finishPCMSink(trailingChunk: nil)
-                self.audio.stop()
+                self.finishPCMSink(sinkID: sinkID, trailingChunk: nil)
+                self.stopAudioIfOwned(by: audioOwnerID)
+                self.activeLongSinkID = nil
                 self.isLongRecording = false
                 self.isLongPaused = false
                 self.hotkeyManager.isLongRecordingMode = false
@@ -929,24 +1042,34 @@ final class AppController: ObservableObject {
     }
 
     func toggleLongRecordingPause() async {
-        guard isLongRecording, !isLongFinalizing else { return }
+        guard isLongRecording, !isLongFinalizing, !isTogglingLongPause, !isOpeningLongMic else { return }
+        guard let sinkID = activeLongSinkID else { return }
+        let genID = longSessionGenID
+        isTogglingLongPause = true
+        defer { isTogglingLongPause = false }
+
         if isLongPaused {
+            let resumeAudioOwnerID = claimAudioOwner()
             do {
-                try await audio.startAsync()
-                isLongPaused = false
-                hudPhase = .longRecording(isPaused: false)
-                hud.reposition()
-                await activeLongSession?.resume()
+                try await audio.startAsync(sessionToken: sinkID)
             } catch {
-                showErrorToast("Failed to resume microphone: \(error.localizedDescription)")
-            }
-        } else {
-            let tail = await audio.stopAndDrainTailAsync()
-            if !tail.isEmpty {
-                pcmSinkLock.withLock { cont in
-                    _ = cont?.yield(tail)
+                if longSessionGenID == genID, isLongRecording, !isLongFinalizing {
+                    showErrorToast("Failed to resume microphone: \(error.localizedDescription)")
                 }
+                return
             }
+            guard longSessionGenID == genID, isLongRecording, !isLongFinalizing else {
+                stopAudioIfOwned(by: resumeAudioOwnerID)
+                return
+            }
+            isLongPaused = false
+            hudPhase = .longRecording(isPaused: false)
+            hud.reposition()
+            await activeLongSession?.resume()
+        } else {
+            // Flush tail directly on pcmQueue in strict FIFO order before marking paused.
+            await audio.stopAndFlushTailToCallbackAsync()
+            guard longSessionGenID == genID, isLongRecording, !isLongFinalizing else { return }
             audioLevel = 0
             isLongPaused = true
             hudPhase = .longRecording(isPaused: true)
@@ -959,41 +1082,64 @@ final class AppController: ObservableObject {
         guard isLongRecording else { return }
         CrashDiagnostics.breadcrumb("stopLongRecording.start")
         let genID = longSessionGenID
+        let sinkID = activeLongSinkID
+        activeLongSinkID = nil
+        _ = claimAudioOwner() // Supersedes any in-flight resume attempt
         isLongRecording = false
         isLongPaused = false
         isLongFinalizing = true
         activeLongSilenceCountdownS = nil
         hotkeyManager.isLongRecordingMode = false
         audioLevel = 0
+        clearHUDNotice()
         hudPhase = .longFinalizing
         hud.reposition()
 
-        let finalTail = await audio.stopAndDrainTailAsync()
+        // Flush remaining mic tail directly on pcmQueue (FIFO), then close the stream.
+        await audio.stopAndFlushTailToCallbackAsync()
         guard longSessionGenID == genID else { return }
-        finishPCMSink(trailingChunk: finalTail)
+        finishPCMSink(sinkID: sinkID, trailingChunk: nil)
 
         let sess: LongRecordingSession?
+        var startFailureMessage: String?
         if let ready = activeLongSession {
             activeLongSession = nil
             sess = ready
         } else if let pending = longSessionStartTask {
             longSessionStartTask = nil
-            sess = try? await pending.value
+            do {
+                sess = try await pending.value
+            } catch {
+                sess = nil
+                startFailureMessage = error.localizedDescription
+            }
         } else {
             sess = nil
         }
 
         guard let sess else {
+            longSessionGenID &+= 1
             isLongFinalizing = false
+            activeLongSessionRecord = nil
+            activeLongPartialText = ""
+            activeLongElapsedS = 0
             clearDictationStatusText()
-            hudPhase = .hidden
-            hud.hide()
+            clearHUDNotice()
+            if let msg = startFailureMessage {
+                showErrorToast("Long recording failed: \(msg)")
+            } else {
+                hudPhase = .hidden
+                hud.hide()
+            }
             return
         }
 
         let saved = await sess.finish()
+        let finishFailure = await sess.failureReason
         guard longSessionGenID == genID else { return }
 
+        // Advance generation so no late-arriving async `onUpdate` task can resurrect `activeLongSessionRecord`.
+        longSessionGenID &+= 1
         isLongFinalizing = false
         activeLongSessionRecord = nil
         activeLongPartialText = ""
@@ -1001,17 +1147,22 @@ final class AppController: ObservableObject {
         activeLongSilenceCountdownS = nil
         livePreview = ""
         clearDictationStatusText()
+        clearHUDNotice()
 
         upsertLongSessionInList(saved)
         selectedLongSessionID = saved.id
 
-        if soundCueEnabled {
-            playReadyCue()
+        if saved.status == "failed" || finishFailure != nil {
+            showErrorToast(finishFailure ?? "Failed to save recording cleanly")
+        } else {
+            if soundCueEnabled {
+                playReadyCue()
+            }
+            let toast = autoStoppedBySilence
+                ? "Auto-stopped (silence) · \(saved.formattedDuration)"
+                : "Transcript saved · \(saved.formattedDuration)"
+            showDoneToast(toast)
         }
-        let toast = autoStoppedBySilence
-            ? "Auto-stopped (silence) · \(saved.formattedDuration)"
-            : "Transcript saved · \(saved.formattedDuration)"
-        showDoneToast(toast)
         await refreshStatus()
         await refreshLongSessions()
     }
@@ -1046,11 +1197,17 @@ final class AppController: ObservableObject {
 
     func deleteLongSession(id: String) async {
         guard activeLongSessionRecord?.id != id else { return }
+        guard longPostProcessStatusByID[id] == nil else {
+            showErrorToast("Wait for LLM processing to finish before deleting")
+            return
+        }
         if await engine.deleteLongSessionAsync(id: id) {
             longSessions.removeAll { $0.id == id }
             if selectedLongSessionID == id {
                 selectedLongSessionID = longSessions.first?.id
             }
+        } else {
+            showErrorToast("Failed to delete session")
         }
     }
 
@@ -1060,15 +1217,20 @@ final class AppController: ObservableObject {
         title: String? = nil,
         deleteOriginals: Bool = false
     ) async -> LongRecordingRecord? {
+        let uniqueIDs = Array(Set(ids))
+        if uniqueIDs.contains(where: { longPostProcessStatusByID[$0] != nil }) {
+            showErrorToast("Wait for LLM cleanup/summary to finish before combining")
+            return nil
+        }
         do {
             let combined = try await engine.combineLongSessionsAsync(
-                ids: ids,
+                ids: uniqueIDs,
                 title: title,
                 deleteOriginals: deleteOriginals
             )
             await refreshLongSessions()
             selectedLongSessionID = combined.id
-            showDoneToast("Combined \(ids.count) sessions · \(combined.formattedDuration)")
+            showDoneToast("Combined sessions · \(combined.formattedDuration)")
             return combined
         } catch {
             lastError = error.localizedDescription

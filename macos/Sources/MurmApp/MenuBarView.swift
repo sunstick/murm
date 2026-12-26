@@ -364,6 +364,7 @@ struct MenuBarView: View {
                         Image(systemName: controller.isLongPaused ? "play.fill" : "pause.fill")
                     }
                     .controlSize(.small)
+                    .disabled(controller.isTogglingLongPause)
                     .help(controller.isLongPaused ? "Resume recording" : "Pause recording")
 
                     Button {

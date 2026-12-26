@@ -137,11 +137,12 @@ struct FloatingHUDView: View {
                     } label: {
                         Image(systemName: isPaused ? "play.fill" : "pause.fill")
                             .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.92))
+                            .foregroundStyle(.white.opacity(controller.isTogglingLongPause ? 0.45 : 0.92))
                             .frame(width: 24, height: 22)
                             .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(controller.isTogglingLongPause)
                     .help(isPaused ? "Resume recording" : "Pause recording")
 
                     Button {
@@ -185,6 +186,18 @@ struct FloatingHUDView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.cyan.opacity(0.9))
                     .lineLimit(1)
+            }
+
+            if let notice = controller.hudBannerNotice, !notice.text.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(notice.isError ? .orange : .green)
+                    Text(notice.text)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(notice.isError ? .orange : .green)
+                        .lineLimit(1)
+                }
             }
 
             if !controller.livePreview.isEmpty {
@@ -235,6 +248,18 @@ struct FloatingHUDView: View {
                     .foregroundStyle(.white.opacity(0.45))
             }
 
+            if let notice = controller.hudBannerNotice, !notice.text.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(notice.isError ? .orange : .green)
+                    Text(notice.text)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(notice.isError ? .orange : .green)
+                        .lineLimit(1)
+                }
+            }
+
             if !controller.livePreview.isEmpty {
                 Text(controller.livePreview)
                     .font(.system(size: 13))
@@ -263,6 +288,17 @@ struct FloatingHUDView: View {
                 Text(title)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.95))
+            }
+            if let notice = controller.hudBannerNotice, !notice.text.isEmpty, controller.isDictating {
+                HStack(spacing: 5) {
+                    Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(notice.isError ? .orange : .green)
+                    Text(notice.text)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(notice.isError ? .orange : .green)
+                        .lineLimit(1)
+                }
             }
             if !subtitle.isEmpty {
                 Text(subtitle)

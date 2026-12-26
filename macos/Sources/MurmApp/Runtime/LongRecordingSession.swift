@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -9,6 +10,7 @@ final class StreamingWAVWriter: @unchecked Sendable {
         var totalPCMBytes: UInt64 = 0
         var bytesSinceHeaderSync: UInt64 = 0
         var closed: Bool = false
+        var lastError: Error?
     }
 
     let url: URL
@@ -45,26 +47,41 @@ final class StreamingWAVWriter: @unchecked Sendable {
         lock.withLock { $0.totalPCMBytes }
     }
 
+    var lastWriteError: Error? {
+        lock.withLock { $0.lastError }
+    }
+
     var durationSeconds: Double {
         let bytesPerSec = Double(max(1, sampleRate * channels * 2))
         return ((Double(totalPCMBytes) / bytesPerSec) * 10).rounded() / 10
     }
 
     func append(_ pcm: Data) {
+        try? appendThrowing(pcm)
+    }
+
+    func appendThrowing(_ pcm: Data) throws {
         guard !pcm.isEmpty else { return }
-        lock.withLock { state in
-            guard !state.closed, let handle = state.handle else { return }
+        try lock.withLock { state in
+            guard !state.closed, let handle = state.handle else {
+                throw NSError(
+                    domain: "MurmAudio",
+                    code: -20,
+                    userInfo: [NSLocalizedDescriptionKey: "WAV writer is already closed."]
+                )
+            }
             do {
                 try handle.write(contentsOf: pcm)
                 state.totalPCMBytes += UInt64(pcm.count)
                 state.bytesSinceHeaderSync += UInt64(pcm.count)
                 if state.bytesSinceHeaderSync >= headerSyncIntervalBytes {
-                    Self.patchHeaderLocked(handle: handle, pcmByteCount: state.totalPCMBytes)
-                    try? handle.synchronize()
                     state.bytesSinceHeaderSync = 0
+                    try Self.patchHeaderLocked(handle: handle, pcmByteCount: state.totalPCMBytes)
+                    try handle.synchronize()
                 }
             } catch {
-                // Keep writer alive if a transient write error occurred.
+                state.lastError = error
+                throw error
             }
         }
     }
@@ -72,21 +89,40 @@ final class StreamingWAVWriter: @unchecked Sendable {
     func flushHeader() {
         lock.withLock { state in
             guard !state.closed, let handle = state.handle else { return }
-            Self.patchHeaderLocked(handle: handle, pcmByteCount: state.totalPCMBytes)
-            try? handle.synchronize()
-            state.bytesSinceHeaderSync = 0
+            do {
+                try Self.patchHeaderLocked(handle: handle, pcmByteCount: state.totalPCMBytes)
+                try handle.synchronize()
+                state.bytesSinceHeaderSync = 0
+            } catch {
+                state.lastError = error
+            }
         }
     }
 
     func close() {
-        lock.withLock { state in
-            guard !state.closed else { return }
+        try? closeThrowing()
+    }
+
+    func closeThrowing() throws {
+        try lock.withLock { state in
+            guard !state.closed else {
+                if let err = state.lastError { throw err }
+                return
+            }
             state.closed = true
             if let handle = state.handle {
-                Self.patchHeaderLocked(handle: handle, pcmByteCount: state.totalPCMBytes)
-                try? handle.synchronize()
-                try? handle.close()
                 state.handle = nil
+                do {
+                    try Self.patchHeaderLocked(handle: handle, pcmByteCount: state.totalPCMBytes)
+                    try handle.synchronize()
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    state.lastError = state.lastError ?? error
+                }
+            }
+            if let err = state.lastError {
+                throw err
             }
         }
     }
@@ -95,18 +131,34 @@ final class StreamingWAVWriter: @unchecked Sendable {
         close()
     }
 
-    private static func patchHeaderLocked(handle: FileHandle, pcmByteCount: UInt64) {
+    /// Patches the 32-bit RIFF & data chunk sizes using POSIX `pwrite`, which writes at
+    /// explicit file offsets WITHOUT modifying the FileHandle's EOF write offset.
+    private static func patchHeaderLocked(handle: FileHandle, pcmByteCount: UInt64) throws {
         let dataSize = UInt32(min(pcmByteCount, UInt64(UInt32.max - 36)))
         let riffSize = UInt32(36) &+ dataSize
         var riffLE = riffSize.littleEndian
         var dataLE = dataSize.littleEndian
-        let riffBytes = withUnsafeBytes(of: &riffLE) { Data($0) }
-        let dataBytes = withUnsafeBytes(of: &dataLE) { Data($0) }
-        try? handle.seek(toOffset: 4)
-        try? handle.write(contentsOf: riffBytes)
-        try? handle.seek(toOffset: 40)
-        try? handle.write(contentsOf: dataBytes)
-        _ = try? handle.seekToEnd()
+        let fd = handle.fileDescriptor
+        try pwriteAll(fd: fd, value: &riffLE, offset: 4)
+        try pwriteAll(fd: fd, value: &dataLE, offset: 40)
+    }
+
+    private static func pwriteAll(fd: Int32, value: inout UInt32, offset: off_t) throws {
+        try withUnsafeBytes(of: &value) { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let rc = Darwin.pwrite(fd, base.advanced(by: written), raw.count - written, offset + off_t(written))
+                if rc < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if rc == 0 {
+                    throw POSIXError(.EIO)
+                }
+                written += rc
+            }
+        }
     }
 
     static func makeHeader(pcmByteCount: UInt64, sampleRate: Int, channels: Int) -> Data {
@@ -218,13 +270,16 @@ actor LongRecordingSession {
     private let onUpdate: @Sendable (LongRecordingUpdate) -> Void
     private let onStatus: (@Sendable (RuntimeStatusSource, String) -> Void)?
     private let onSilenceAutoStop: (@Sendable () -> Void)?
+    private let openRealtimeFn: @Sendable () async throws -> URLSessionWebSocketTask
 
     private var record: LongRecordingRecord
     private var silenceTracker: SilenceTracker
     private var didTriggerSilenceAutoStop: Bool = false
     private var ws: URLSessionWebSocketTask?
     private var relayTask: Task<Void, Never>?
-    private var pcmPumpTask: Task<Void, Never>?
+    private var diskPumpTask: Task<Void, Never>?
+    private var asrPumpTask: Task<Void, Never>?
+    private var asrStreamContinuation: AsyncStream<Data>.Continuation?
     private var livePartialText: String = ""
     private var currentSegmentStartS: Double = 0
     private var nextSegmentIndex: Int = 0
@@ -232,6 +287,8 @@ actor LongRecordingSession {
     private var isStopping: Bool = false
     private var isClosed: Bool = false
     private var sessionEnded: Bool = false
+    private var didReportDiskWriteError: Bool = false
+    private var lastFailureReason: String?
     private var lastReconnectAttemptAt: Date = .distantPast
     private var lastElapsedEmitAt: Date = .distantPast
     private var completedWaiter: CheckedContinuation<Void, Never>?
@@ -247,7 +304,8 @@ actor LongRecordingSession {
         silenceAutoStopSeconds: Double = 0,
         onUpdate: @escaping @Sendable (LongRecordingUpdate) -> Void,
         onStatus: (@Sendable (RuntimeStatusSource, String) -> Void)? = nil,
-        onSilenceAutoStop: (@Sendable () -> Void)? = nil
+        onSilenceAutoStop: (@Sendable () -> Void)? = nil,
+        openRealtimeFn: (@Sendable () async throws -> URLSessionWebSocketTask)? = nil
     ) {
         self.config = config
         self.store = store
@@ -259,6 +317,15 @@ actor LongRecordingSession {
         self.onUpdate = onUpdate
         self.onStatus = onStatus
         self.onSilenceAutoStop = onSilenceAutoStop
+        self.openRealtimeFn = openRealtimeFn ?? {
+            let (socket, _) = try await asr.openRealtime(
+                finalPrompt: "",
+                language: nil,
+                handshakeTimeoutSeconds: 10.0,
+                onStatus: { msg in onStatus?(.asr, msg) }
+            )
+            return socket
+        }
     }
 
     var sessionID: String { record.id }
@@ -267,23 +334,41 @@ actor LongRecordingSession {
         record
     }
 
+    var failureReason: String? {
+        lastFailureReason
+    }
+
     /// Safe synchronous WAV close for `applicationWillTerminate`.
     nonisolated func flushWAVSync() {
         wavWriter.close()
     }
 
     func start(pcmStream: AsyncStream<Data>) async {
-        await store.upsertLongSessionAsync(record)
+        _ = await store.upsertLongSessionAsync(record)
         emitUpdate()
 
         if let ws {
             startRelayTask(for: ws)
         }
 
-        pcmPumpTask = Task { [weak self] in
+        // Decouple ASR WebSocket streaming from disk recording: even if ASR reconnects
+        // or stalls for seconds, `diskPumpTask` writes every single PCM byte straight
+        // to `audio.wav` without ever waiting on network I/O.
+        let (asrStream, asrCont) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(600))
+        self.asrStreamContinuation = asrCont
+
+        diskPumpTask = Task { [weak self] in
             for await chunk in pcmStream {
                 guard let self else { break }
-                await self.consumePCMChunk(chunk)
+                await self.consumeDiskPCMChunk(chunk)
+            }
+        }
+
+        asrPumpTask = Task { [weak self] in
+            for await chunk in asrStream {
+                if Task.isCancelled { break }
+                guard let self else { break }
+                await self.sendASRChunk(chunk)
             }
         }
     }
@@ -299,7 +384,10 @@ actor LongRecordingSession {
         if let ws {
             try? await NativeASRSupervisor.sendRealtimeEvent(ws: ws, type: "input_audio_buffer.commit")
         }
-        await store.upsertLongSessionAsync(record)
+        // Re-check after suspension: `finish()` may have run while `sendRealtimeEvent` was in flight.
+        guard !isClosed, !isStopping else { return }
+        _ = await store.upsertLongSessionAsync(record)
+        guard !isClosed, !isStopping else { return }
         emitUpdate()
     }
 
@@ -311,7 +399,8 @@ actor LongRecordingSession {
         record.status = "recording"
         currentSegmentStartS = wavWriter.durationSeconds
         record.updatedAt = Date().timeIntervalSince1970
-        await store.upsertLongSessionAsync(record)
+        _ = await store.upsertLongSessionAsync(record)
+        guard !isClosed, !isStopping else { return }
         emitUpdate()
     }
 
@@ -320,29 +409,40 @@ actor LongRecordingSession {
         if seconds <= 0 {
             didTriggerSilenceAutoStop = false
         }
+        guard !isClosed else { return }
         emitUpdate()
     }
 
     func updateTitle(_ title: String) async {
+        guard !isClosed else { return }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         record.title = trimmed
         record.updatedAt = Date().timeIntervalSince1970
-        await store.upsertLongSessionAsync(record)
+        _ = await store.upsertLongSessionAsync(record)
+        guard !isClosed else { return }
         emitUpdate()
     }
 
-    /// Finishes draining remaining PCM, flushes the final ASR segment, closes `audio.wav`,
-    /// persists final `transcript.md` + SQLite row, and releases the ASR active session.
+    /// Finishes draining 100% of remaining PCM to disk, flushes the final ASR segment,
+    /// closes `audio.wav`, persists final `transcript.md` + SQLite row, and releases ASR.
     func finish() async -> LongRecordingRecord {
         guard !isClosed else { return record }
         isStopping = true
         isPaused = false
 
-        let pump = pcmPumpTask
-        pcmPumpTask = nil
-        if let pump {
-            await awaitTaskWithTimeout(pump, timeoutSeconds: 5.0)
+        // 1. Drain EVERY remaining chunk from `pcmStream` to `audio.wav` (pure disk I/O, never blocked on ASR).
+        let diskPump = diskPumpTask
+        diskPumpTask = nil
+        await diskPump?.value
+
+        // 2. Finish the ASR queue and allow a bounded flush (cancelling if stuck in slow reconnect).
+        asrStreamContinuation?.finish()
+        asrStreamContinuation = nil
+        let asrPump = asrPumpTask
+        asrPumpTask = nil
+        if let asrPump {
+            await awaitTaskWithTimeout(asrPump, timeoutSeconds: 4.0)
         }
 
         if let activeWS = ws, !wsCompleted {
@@ -371,29 +471,49 @@ actor LongRecordingSession {
         ws?.cancel(with: .normalClosure, reason: nil)
         ws = nil
 
-        wavWriter.close()
+        var closeError: Error?
+        do {
+            try wavWriter.closeThrowing()
+        } catch {
+            closeError = error
+        }
 
+        let diskError = wavWriter.lastWriteError ?? closeError
         record.durationS = wavWriter.durationSeconds
-        record.status = "completed"
+        record.status = diskError == nil ? "completed" : "failed"
         record.updatedAt = Date().timeIntervalSince1970
-        await store.upsertLongSessionAsync(record)
-        emitUpdate()
+        let persisted = await store.upsertLongSessionAsync(record)
+        if let diskError {
+            lastFailureReason = "Audio save failed: \(diskError.localizedDescription)"
+        } else if !persisted {
+            record.status = "failed"
+            lastFailureReason = "Failed to save transcript to database or disk."
+        } else {
+            lastFailureReason = nil
+        }
         await endASRSessionOnce()
         return record
     }
 
     // MARK: - Internal Streaming & Reconnect
 
-    private func consumePCMChunk(_ chunk: Data) async {
+    /// Disk-only consumer: never awaits ASR network/reconnect, never drops pre-pause audio.
+    private func consumeDiskPCMChunk(_ chunk: Data) async {
         guard !isClosed, !chunk.isEmpty else { return }
-        if isPaused { return }
 
-        wavWriter.append(chunk)
+        do {
+            try wavWriter.appendThrowing(chunk)
+        } catch {
+            if !didReportDiskWriteError {
+                didReportDiskWriteError = true
+                lastFailureReason = "Audio save failed: \(error.localizedDescription)"
+                onStatus?(.asr, "Audio write error: \(error.localizedDescription)")
+            }
+        }
         let elapsed = wavWriter.durationSeconds
         record.durationS = elapsed
-        await asr.touchActivity()
 
-        if !isStopping, !didTriggerSilenceAutoStop {
+        if !isPaused, !isStopping, !didTriggerSilenceAutoStop {
             let shouldAutoStop = silenceTracker.observe(
                 pcm16: chunk,
                 sampleRate: config.sampleRate,
@@ -411,12 +531,26 @@ actor LongRecordingSession {
             emitUpdate()
         }
 
+        // Hand off asynchronously to the independent ASR worker.
+        _ = asrStreamContinuation?.yield(chunk)
+    }
+
+    /// Independent ASR WebSocket consumer: reconnects and sends chunks without ever stalling disk writes.
+    private func sendASRChunk(_ chunk: Data) async {
+        guard !isClosed, !chunk.isEmpty else { return }
+        await asr.touchActivity()
+
+        let now = Date()
         if ws == nil, !isStopping, now.timeIntervalSince(lastReconnectAttemptAt) >= 3.0 {
             lastReconnectAttemptAt = now
             await attemptReconnect()
+            if ws == nil {
+                // Apply cooldown from completion of the failed attempt so a 10s timeout doesn't spin immediately.
+                lastReconnectAttemptAt = Date()
+            }
         }
 
-        guard let activeWS = ws else { return }
+        guard !isClosed, let activeWS = ws else { return }
         do {
             try await NativeASRSupervisor.sendPCM16Chunk(
                 ws: activeWS,
@@ -431,13 +565,8 @@ actor LongRecordingSession {
     private func attemptReconnect() async {
         guard !isClosed, !isStopping, ws == nil else { return }
         do {
-            let (newWS, _) = try await asr.openRealtime(
-                finalPrompt: "",
-                language: nil,
-                handshakeTimeoutSeconds: 10.0,
-                onStatus: { [onStatus] msg in onStatus?(.asr, msg) }
-            )
-            guard !isClosed, !isStopping else {
+            let newWS = try await openRealtimeFn()
+            guard !isClosed, !isStopping, !Task.isCancelled else {
                 newWS.cancel(with: .normalClosure, reason: nil)
                 return
             }
@@ -447,7 +576,9 @@ actor LongRecordingSession {
             currentSegmentStartS = wavWriter.durationSeconds
             startRelayTask(for: newWS)
         } catch {
-            onStatus?(.asr, "Live transcript reconnecting · audio still saving")
+            if !isClosed, !isStopping {
+                onStatus?(.asr, "Live transcript reconnecting · audio still saving")
+            }
         }
     }
 
@@ -457,6 +588,10 @@ actor LongRecordingSession {
         relayTask?.cancel()
         relayTask = nil
         oldWS?.cancel(with: .goingAway, reason: nil)
+        guard !isClosed else {
+            resolveCompletedWaiter()
+            return
+        }
 
         // Commit any visible partial text before reconnecting so we don't lose words.
         let partial = livePartialText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -686,115 +821,196 @@ enum LongSessionCombiner {
             return "Combined (\(sources.count)) · \(startFmt.string(from: firstDate))–\(endFmt.string(from: lastDate))"
         }()
 
-        let (_, audioURL, markdownURL) = try store.prepareLongSessionDirectory(sessionID: newID)
+        let (folderURL, audioURL, markdownURL) = try store.prepareLongSessionDirectory(sessionID: newID)
 
-        let (combinedSegments, finalDurationS, asrModel) = try await Task.detached(priority: .userInitiated) {
-            var sampleRate = 16_000
-            var channels = 1
-            var wavWriter: StreamingWAVWriter?
-            var mergedSegments: [TranscriptSegment] = []
-            var nextSegID = 0
-            var timelineOffsetS: Double = 0
-            var detectedASR = ""
-
-            for src in sources {
-                if detectedASR.isEmpty, !src.asrModel.isEmpty {
-                    detectedASR = src.asrModel
-                }
-
-                var actualAudioDurationS: Double?
-                let srcAudioURL = URL(fileURLWithPath: src.audioPath)
-                if let wavInfo = readWAVFormat(at: srcAudioURL) {
-                    if wavWriter == nil {
-                        sampleRate = wavInfo.sampleRate
-                        channels = wavInfo.channels
-                        wavWriter = try StreamingWAVWriter(
-                            url: audioURL,
-                            sampleRate: sampleRate,
-                            channels: channels
-                        )
-                    }
-                    if wavInfo.sampleRate == sampleRate, wavInfo.channels == channels, let writer = wavWriter {
-                        let copiedBytes = appendWAVPayload(
-                            from: srcAudioURL,
-                            dataOffset: wavInfo.dataOffset,
-                            dataBytes: wavInfo.dataSize,
-                            to: writer
-                        )
-                        let bytesPerSec = Double(max(1, sampleRate * channels * 2))
-                        actualAudioDurationS = Double(copiedBytes) / bytesPerSec
-                    }
-                }
-
-                let segMaxEnd = src.segments.map(\.endS).max() ?? 0
-                let srcDuration = max(src.durationS, actualAudioDurationS ?? 0, segMaxEnd)
-
-                if !src.segments.isEmpty {
-                    for seg in src.segments {
-                        let trimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { continue }
-                        mergedSegments.append(TranscriptSegment(
-                            id: nextSegID,
-                            startS: timelineOffsetS + max(0, seg.startS),
-                            endS: timelineOffsetS + max(seg.startS, seg.endS),
-                            text: trimmed
-                        ))
-                        nextSegID += 1
-                    }
-                } else {
-                    let trimmedRaw = src.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmedRaw.isEmpty {
-                        mergedSegments.append(TranscriptSegment(
-                            id: nextSegID,
-                            startS: timelineOffsetS,
-                            endS: timelineOffsetS + max(0, srcDuration),
-                            text: trimmedRaw
-                        ))
-                        nextSegID += 1
-                    }
-                }
-
-                timelineOffsetS += max(0, srcDuration)
-            }
-
-            wavWriter?.close()
-            let totalDuration = ((max(timelineOffsetS, wavWriter?.durationSeconds ?? 0)) * 10).rounded() / 10
-            return (mergedSegments, totalDuration, detectedASR)
-        }.value
-
-        let combinedRaw = LongRecordingSession.joinSegments(combinedSegments)
-        let combined = LongRecordingRecord(
-            id: newID,
-            title: resolvedTitle,
-            createdAt: now.timeIntervalSince1970,
-            updatedAt: now.timeIntervalSince1970,
-            durationS: finalDurationS,
-            status: "completed",
-            audioPath: audioURL.path,
-            markdownPath: markdownURL.path,
-            segments: combinedSegments,
-            rawText: combinedRaw,
-            cleanText: nil,
-            summaryText: nil,
-            asrModel: asrModel,
-            llmModel: nil
-        )
-        await store.upsertLongSessionAsync(combined)
-
-        if deleteOriginals {
-            for src in sources {
-                _ = await store.deleteLongSessionAsync(id: src.id)
-            }
+        // Pre-flight validate EVERY source audio file BEFORE writing or deleting anything.
+        struct ValidatedSource {
+            let record: LongRecordingRecord
+            let wavInfo: WAVHeaderInfo?
         }
-        return combined
+
+        var expectedSampleRate: Int?
+        var expectedChannels: Int?
+        var validatedSources: [ValidatedSource] = []
+        let fm = FileManager.default
+
+        do {
+            for src in sources {
+                let srcAudioURL = URL(fileURLWithPath: src.audioPath)
+                let fileExists = fm.fileExists(atPath: srcAudioURL.path)
+                if fileExists {
+                    guard let wavInfo = readWAVFormat(at: srcAudioURL) else {
+                        throw NSError(
+                            domain: "MurmLongSession",
+                            code: 12,
+                            userInfo: [NSLocalizedDescriptionKey: "Cannot combine: audio file for \"\(src.title)\" is unreadable or not 16-bit PCM WAV."]
+                        )
+                    }
+                    if let sr = expectedSampleRate, let ch = expectedChannels {
+                        guard wavInfo.sampleRate == sr && wavInfo.channels == ch else {
+                            throw NSError(
+                                domain: "MurmLongSession",
+                                code: 13,
+                                userInfo: [NSLocalizedDescriptionKey: "Cannot combine sessions with mismatched audio formats (\(sr) Hz/\(ch)ch vs \(wavInfo.sampleRate) Hz/\(wavInfo.channels)ch in \"\(src.title)\")."]
+                            )
+                        }
+                    } else {
+                        expectedSampleRate = wavInfo.sampleRate
+                        expectedChannels = wavInfo.channels
+                    }
+                    validatedSources.append(ValidatedSource(record: src, wavInfo: wavInfo))
+                } else if src.durationS > 0 {
+                    throw NSError(
+                        domain: "MurmLongSession",
+                        code: 14,
+                        userInfo: [NSLocalizedDescriptionKey: "Cannot combine: audio file missing for \"\(src.title)\"."]
+                    )
+                } else {
+                    validatedSources.append(ValidatedSource(record: src, wavInfo: nil))
+                }
+            }
+
+            let (combinedSegments, finalDurationS, asrModel) = try await Task.detached(priority: .userInitiated) {
+                let sampleRate = expectedSampleRate ?? 16_000
+                let channels = expectedChannels ?? 1
+                var wavWriter: StreamingWAVWriter?
+                var mergedSegments: [TranscriptSegment] = []
+                var nextSegID = 0
+                var timelineOffsetS: Double = 0
+                var detectedASR = ""
+                var expectedPCMBytes: UInt64 = 0
+
+                for item in validatedSources {
+                    let src = item.record
+                    if detectedASR.isEmpty, !src.asrModel.isEmpty {
+                        detectedASR = src.asrModel
+                    }
+
+                    var actualAudioDurationS: Double?
+                    if let wavInfo = item.wavInfo {
+                        let srcAudioURL = URL(fileURLWithPath: src.audioPath)
+                        if wavWriter == nil {
+                            wavWriter = try StreamingWAVWriter(
+                                url: audioURL,
+                                sampleRate: sampleRate,
+                                channels: channels
+                            )
+                        }
+                        if let writer = wavWriter {
+                            let copiedBytes = try appendWAVPayloadThrowing(
+                                from: srcAudioURL,
+                                dataOffset: wavInfo.dataOffset,
+                                dataBytes: wavInfo.dataSize,
+                                to: writer
+                            )
+                            guard copiedBytes == wavInfo.dataSize else {
+                                throw NSError(
+                                    domain: "MurmLongSession",
+                                    code: 15,
+                                    userInfo: [NSLocalizedDescriptionKey: "Incomplete audio copy for \"\(src.title)\" (\(copiedBytes) of \(wavInfo.dataSize) bytes)."]
+                                )
+                            }
+                            expectedPCMBytes += copiedBytes
+                            let bytesPerSec = Double(max(1, sampleRate * channels * 2))
+                            actualAudioDurationS = Double(copiedBytes) / bytesPerSec
+                        }
+                    }
+
+                    let segMaxEnd = src.segments.map(\.endS).max() ?? 0
+                    let srcDuration = max(src.durationS, actualAudioDurationS ?? 0, segMaxEnd)
+
+                    if !src.segments.isEmpty {
+                        for seg in src.segments {
+                            let trimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { continue }
+                            mergedSegments.append(TranscriptSegment(
+                                id: nextSegID,
+                                startS: timelineOffsetS + max(0, seg.startS),
+                                endS: timelineOffsetS + max(seg.startS, seg.endS),
+                                text: trimmed
+                            ))
+                            nextSegID += 1
+                        }
+                    } else {
+                        let trimmedRaw = src.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedRaw.isEmpty {
+                            mergedSegments.append(TranscriptSegment(
+                                id: nextSegID,
+                                startS: timelineOffsetS,
+                                endS: timelineOffsetS + max(0, srcDuration),
+                                text: trimmedRaw
+                            ))
+                            nextSegID += 1
+                        }
+                    }
+
+                    timelineOffsetS += max(0, srcDuration)
+                }
+
+                try wavWriter?.closeThrowing()
+
+                // Verify output WAV exists and matches expected byte length on disk.
+                if expectedPCMBytes > 0 {
+                    let attrs = try FileManager.default.attributesOfItem(atPath: audioURL.path)
+                    let actualSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                    let expectedFileSize = UInt64(44) + expectedPCMBytes
+                    guard actualSize == expectedFileSize else {
+                        throw NSError(
+                            domain: "MurmLongSession",
+                            code: 16,
+                            userInfo: [NSLocalizedDescriptionKey: "Combined audio verification failed (expected \(expectedFileSize) bytes, got \(actualSize))."]
+                        )
+                    }
+                }
+
+                let totalDuration = ((max(timelineOffsetS, wavWriter?.durationSeconds ?? 0)) * 10).rounded() / 10
+                return (mergedSegments, totalDuration, detectedASR)
+            }.value
+
+            let combinedRaw = LongRecordingSession.joinSegments(combinedSegments)
+            let combined = LongRecordingRecord(
+                id: newID,
+                title: resolvedTitle,
+                createdAt: now.timeIntervalSince1970,
+                updatedAt: now.timeIntervalSince1970,
+                durationS: finalDurationS,
+                status: "completed",
+                audioPath: audioURL.path,
+                markdownPath: markdownURL.path,
+                segments: combinedSegments,
+                rawText: combinedRaw,
+                cleanText: nil,
+                summaryText: nil,
+                asrModel: asrModel,
+                llmModel: nil
+            )
+
+            // Commit combined session (SQLite + Markdown) and optionally delete originals atomically.
+            try await store.commitCombinedLongSessionAsync(
+                combined: combined,
+                deleteOriginalIDs: deleteOriginals ? sources.map(\.id) : []
+            )
+            return combined
+        } catch {
+            // Clean up any half-written combined folder; originals remain completely untouched.
+            try? fm.removeItem(at: folderURL)
+            throw error
+        }
     }
 
     private static func readWAVFormat(at url: URL) -> WAVHeaderInfo? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSizeNum = attrs[.size] as? NSNumber
+        else { return nil }
+        let fileSize = fileSizeNum.uint64Value
+        guard fileSize >= 44 else { return nil }
+
         guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? fh.close() }
         guard let header = try? fh.read(upToCount: 44), header.count == 44 else { return nil }
         guard String(data: header.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
               String(data: header.subdata(in: 8..<12), encoding: .ascii) == "WAVE",
+              String(data: header.subdata(in: 12..<16), encoding: .ascii) == "fmt ",
               String(data: header.subdata(in: 36..<40), encoding: .ascii) == "data"
         else { return nil }
 
@@ -804,33 +1020,37 @@ enum LongSessionCombiner {
         let bitsPerSample = header.subdata(in: 34..<36).withUnsafeBytes { $0.load(as: UInt16.self).littleEndian }
         guard audioFormat == 1, bitsPerSample == 16, channels > 0, sampleRate > 0 else { return nil }
 
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 44
-        let availablePCM = fileSize > 44 ? fileSize - 44 : 0
+        let bytesPerFrame = UInt64(channels * 2)
+        let availablePCM = fileSize - 44
         let headerDataSize = UInt64(header.subdata(in: 40..<44).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian })
-        let effectiveBytes = headerDataSize > 0 ? min(headerDataSize, availablePCM) : availablePCM
+
+        // Reject truncated WAVs (header promises more bytes than exist on disk) or unaligned PCM frames.
+        guard headerDataSize <= availablePCM else { return nil }
+        guard headerDataSize % bytesPerFrame == 0, availablePCM % bytesPerFrame == 0 else { return nil }
+
+        // If a crash-recovered recording appended valid aligned PCM after the last 5s header sync,
+        // preserve all of `availablePCM` rather than silently truncating to the older header size.
+        let effectiveBytes = max(headerDataSize, availablePCM)
         return WAVHeaderInfo(sampleRate: sampleRate, channels: channels, dataOffset: 44, dataSize: effectiveBytes)
     }
 
-    private static func appendWAVPayload(
+    private static func appendWAVPayloadThrowing(
         from url: URL,
         dataOffset: UInt64,
         dataBytes: UInt64,
         to writer: StreamingWAVWriter
-    ) -> UInt64 {
-        guard dataBytes > 0, let fh = try? FileHandle(forReadingFrom: url) else { return 0 }
+    ) throws -> UInt64 {
+        guard dataBytes > 0 else { return 0 }
+        let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
-        do {
-            try fh.seek(toOffset: dataOffset)
-        } catch {
-            return 0
-        }
+        try fh.seek(toOffset: dataOffset)
         var remaining = dataBytes
         var copied: UInt64 = 0
         let chunkSize = 65_536
         while remaining > 0 {
             let toRead = Int(min(UInt64(chunkSize), remaining))
-            guard let chunk = try? fh.read(upToCount: toRead), !chunk.isEmpty else { break }
-            writer.append(chunk)
+            guard let chunk = try fh.read(upToCount: toRead), !chunk.isEmpty else { break }
+            try writer.appendThrowing(chunk)
             copied += UInt64(chunk.count)
             remaining -= UInt64(chunk.count)
         }

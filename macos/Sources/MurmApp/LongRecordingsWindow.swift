@@ -433,6 +433,7 @@ struct LongRecordingsView: View {
                         )
                     }
                     .controlSize(.small)
+                    .disabled(controller.isTogglingLongPause || controller.isLongFinalizing)
                     Button {
                         Task { await controller.stopLongRecording() }
                     } label: {
@@ -914,6 +915,7 @@ struct LongRecordingsView: View {
         case "paused": return .orange
         case "completed": return .green
         case "interrupted": return .yellow
+        case "failed": return .red
         default: return .secondary
         }
     }

@@ -14,6 +14,7 @@ final class AudioCapture: @unchecked Sendable {
 
     private var activeSession: CaptureSession?
     private var pendingPCM = Data()
+    private var activePCMToken: UInt64 = 0
     private let chunkByteSize = 3200 // 100ms at 16kHz Int16 mono
     private let bufferByteSize: UInt32 = 1600 // 50ms per AudioQueue buffer for responsive HUD waveform
     private let bufferCount = 4
@@ -21,14 +22,15 @@ final class AudioCapture: @unchecked Sendable {
     // Monotonic generation guarded by `stateLock` so a stop() cancels any in-flight async start().
     private let stateLock = OSAllocatedUnfairLock(initialState: UInt64(0))
 
-    var onPCMChunk: ((Data) -> Void)?
+    var onPCMChunk: ((Data, UInt64) -> Void)?
     var onAudioLevel: ((Float) -> Void)?
 
     // MARK: - Public Lifecycle
 
     /// Starts microphone capture off the main thread with a timeout guard so CoreAudio stalls
-    /// can never freeze the UI.
-    func startAsync(timeoutSeconds: Double = 3.0) async throws {
+    /// can never freeze the UI. Every emitted PCM chunk is tagged with `sessionToken` so stale
+    /// callbacks from an earlier session can never leak into a newer session's stream.
+    func startAsync(sessionToken: UInt64 = 0, timeoutSeconds: Double = 3.0) async throws {
         let targetGen = stateLock.withLock { gen -> UInt64 in
             gen &+= 1
             return gen
@@ -50,11 +52,12 @@ final class AudioCapture: @unchecked Sendable {
             let timeoutTask = Task.detached(priority: .userInitiated) { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
-                let stillCurrent = self.stateLock.withLock { $0 == targetGen }
-                if stillCurrent {
-                    // Advance generation so if the stalled CoreAudio call eventually returns,
-                    // it immediately tears itself down instead of leaking an open mic.
-                    self.stateLock.withLock { $0 &+= 1 }
+                self.stateLock.withLock { gen in
+                    if gen == targetGen {
+                        // Atomically advance generation so if the stalled CoreAudio call eventually
+                        // returns, it immediately tears itself down instead of leaking an open mic.
+                        gen &+= 1
+                    }
                 }
                 finish(.failure(NSError(
                     domain: "MurmAudio",
@@ -80,17 +83,17 @@ final class AudioCapture: @unchecked Sendable {
                 }
 
                 do {
-                    try self.startWithRetryOnLifecycleQueue(expectedGeneration: targetGen)
+                    try self.startWithRetryOnLifecycleQueue(expectedGeneration: targetGen, sessionToken: sessionToken)
                     timeoutTask.cancel()
                     if self.isGenerationCurrent(targetGen) {
                         finish(.success(()))
                     } else {
-                        self.teardownActiveSessionOnLifecycleQueue()
+                        self.stopAndDiscardOnLifecycleQueue()
                         finish(.failure(CancellationError()))
                     }
                 } catch {
                     timeoutTask.cancel()
-                    self.teardownActiveSessionOnLifecycleQueue()
+                    self.stopAndDiscardOnLifecycleQueue()
                     finish(.failure(error))
                 }
             }
@@ -120,15 +123,40 @@ final class AudioCapture: @unchecked Sendable {
         }
     }
 
+    /// Stops microphone capture off the main thread and flushes any trailing PCM bytes directly
+    /// through `onPCMChunk(tail, token)` on `pcmQueue` in strict FIFO order (no MainActor hop).
+    func stopAndFlushTailToCallbackAsync() async {
+        stateLock.withLock { $0 &+= 1 }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lifecycleQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume()
+                    return
+                }
+                self.teardownActiveSessionOnLifecycleQueue()
+                self.pcmQueue.sync {
+                    let tail = Data(self.pendingPCM)
+                    let token = self.activePCMToken
+                    self.pendingPCM = Data()
+                    self.activePCMToken = 0
+                    if !tail.isEmpty, token != 0 {
+                        self.onPCMChunk?(tail, token)
+                    }
+                }
+                continuation.resume()
+            }
+        }
+    }
+
     // MARK: - Lifecycle Queue Implementation
 
     private func isGenerationCurrent(_ gen: UInt64) -> Bool {
         stateLock.withLock { $0 == gen }
     }
 
-    private func startWithRetryOnLifecycleQueue(expectedGeneration: UInt64) throws {
+    private func startWithRetryOnLifecycleQueue(expectedGeneration: UInt64, sessionToken: UInt64) throws {
         do {
-            try startWithLiveInputDeviceOnLifecycleQueue(expectedGeneration: expectedGeneration)
+            try startWithLiveInputDeviceOnLifecycleQueue(expectedGeneration: expectedGeneration, sessionToken: sessionToken)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -138,11 +166,11 @@ final class AudioCapture: @unchecked Sendable {
             guard isGenerationCurrent(expectedGeneration) else {
                 throw CancellationError()
             }
-            try startWithLiveInputDeviceOnLifecycleQueue(expectedGeneration: expectedGeneration)
+            try startWithLiveInputDeviceOnLifecycleQueue(expectedGeneration: expectedGeneration, sessionToken: sessionToken)
         }
     }
 
-    private func startWithLiveInputDeviceOnLifecycleQueue(expectedGeneration: UInt64) throws {
+    private func startWithLiveInputDeviceOnLifecycleQueue(expectedGeneration: UInt64, sessionToken: UInt64) throws {
         guard let deviceID = resolveLiveInputDeviceID() else {
             throw NSError(
                 domain: "MurmAudio",
@@ -153,11 +181,12 @@ final class AudioCapture: @unchecked Sendable {
 
         pcmQueue.sync {
             self.pendingPCM = Data()
+            self.activePCMToken = sessionToken
         }
 
         let targetUID = deviceUID(of: deviceID)
         do {
-            try startAudioQueue(deviceUID: targetUID, expectedGeneration: expectedGeneration)
+            try startAudioQueue(deviceUID: targetUID, expectedGeneration: expectedGeneration, sessionToken: sessionToken)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -167,14 +196,14 @@ final class AudioCapture: @unchecked Sendable {
                 guard isGenerationCurrent(expectedGeneration) else {
                     throw CancellationError()
                 }
-                try startAudioQueue(deviceUID: nil, expectedGeneration: expectedGeneration)
+                try startAudioQueue(deviceUID: nil, expectedGeneration: expectedGeneration, sessionToken: sessionToken)
             } else {
                 throw error
             }
         }
     }
 
-    private func startAudioQueue(deviceUID: String?, expectedGeneration: UInt64) throws {
+    private func startAudioQueue(deviceUID: String?, expectedGeneration: UInt64, sessionToken: UInt64) throws {
         var format = AudioStreamBasicDescription(
             mSampleRate: 16_000,
             mFormatID: kAudioFormatLinearPCM,
@@ -189,15 +218,15 @@ final class AudioCapture: @unchecked Sendable {
 
         let session = CaptureSession { [weak self] data, level in
             guard let self else { return }
-            self.onAudioLevel?(level)
             self.pcmQueue.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.activePCMToken == sessionToken else { return }
+                self.onAudioLevel?(level)
                 self.pendingPCM.append(data)
                 while self.pendingPCM.count >= self.chunkByteSize {
                     let chunk = Data(self.pendingPCM.prefix(self.chunkByteSize))
                     let remaining = self.pendingPCM.dropFirst(self.chunkByteSize)
                     self.pendingPCM = remaining.isEmpty ? Data() : Data(remaining)
-                    self.onPCMChunk?(chunk)
+                    self.onPCMChunk?(chunk, sessionToken)
                 }
             }
         }
@@ -294,6 +323,7 @@ final class AudioCapture: @unchecked Sendable {
         teardownActiveSessionOnLifecycleQueue()
         pcmQueue.sync {
             pendingPCM = Data()
+            activePCMToken = 0
         }
     }
 
@@ -302,6 +332,7 @@ final class AudioCapture: @unchecked Sendable {
         return pcmQueue.sync {
             let tail = Data(pendingPCM)
             pendingPCM = Data()
+            activePCMToken = 0
             return tail
         }
     }
