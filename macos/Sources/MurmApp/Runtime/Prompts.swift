@@ -199,62 +199,6 @@ enum Prompts {
         ]
     }
 
-    static func buildLongSummaryMessages(
-        transcript: String,
-        terms: [String]
-    ) -> [ChatMessage] {
-        let glossarySection = formatGlossarySection(terms: terms)
-        let systemContent = """
-        你是本地语音记录工具（Murm）的纪要整理助手。
-        任务：将 <transcript> 中的长时间语音转写稿整理成清晰、忠实原意的 Markdown 结构化摘要。
-
-        必须严格遵守：
-        1. 保持与原转写稿相同的主要语种（中文为主则用中文，英文为主则用英文，中英混说保留原英文术语），不要擅自翻译。
-        2. 严禁编造转写稿中没有出现的事实、数字、人名或结论；口语中的自我纠正只保留最终结论。
-        3. 输出简洁的 Markdown，按以下结构组织：
-           - ### 概览（1–2 句话概括主题与核心结论）
-           - ### 核心要点（3–7 条精炼要点列表）
-           - ### 待办与决定（仅当原文明确提到行动项、决定或下一步时输出；若没有则省略本节）
-        4. 直接输出 Markdown 正文，不要加开场白、结束语或外层代码块。
-
-        \(glossarySection)
-        """
-        let userContent = "<transcript>\n\(transcript)\n</transcript>"
-        return [
-            ChatMessage(role: "system", content: systemContent),
-            ChatMessage(role: "user", content: userContent),
-        ]
-    }
-
-    static func buildLongSummaryReduceMessages(
-        chunkSummaries: [String],
-        terms: [String]
-    ) -> [ChatMessage] {
-        let glossarySection = formatGlossarySection(terms: terms)
-        let systemContent = """
-        你是本地语音记录工具（Murm）的纪要汇总助手。
-        任务：将同一场长录音的分段摘要合并为一份完整、去重、逻辑连贯的 Markdown 最终摘要。
-
-        必须严格遵守：
-        1. 保持与分段摘要相同的语种与专有名词写法，不要编造未提及的信息。
-        2. 合并重复要点，保留关键细节与时间顺序。
-        3. 输出简洁的 Markdown，使用相同结构：
-           - ### 概览（1–2 句话概括整场内容）
-           - ### 核心要点（按主题归类的精炼要点列表）
-           - ### 待办与决定（仅当分段摘要中提到行动项或决定时输出；若没有则省略本节）
-        4. 直接输出 Markdown 正文，不要加开场白或外层代码块。
-
-        \(glossarySection)
-        """
-        let numbered = chunkSummaries.enumerated().map { idx, text in
-            "<part index=\"\(idx + 1)\">\n\(text)\n</part>"
-        }.joined(separator: "\n\n")
-        return [
-            ChatMessage(role: "system", content: systemContent),
-            ChatMessage(role: "user", content: numbered),
-        ]
-    }
-
     /// Splits a long transcript into bounded character chunks (respecting segment / sentence boundaries)
     /// so local 4K-context LLMs never overflow context or truncate output.
     static func chunkLongText(

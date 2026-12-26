@@ -188,7 +188,6 @@ struct LongRecordingRecord: Identifiable, Equatable, Sendable {
     var segments: [TranscriptSegment]
     var rawText: String
     var cleanText: String?
-    var summaryText: String?
     var asrModel: String
     var llmModel: String?
 
@@ -231,13 +230,6 @@ struct LongRecordingRecord: Identifiable, Equatable, Sendable {
         lines.append("")
         lines.append("# \(title)")
         lines.append("")
-
-        if let summary = summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-            lines.append("## Summary")
-            lines.append("")
-            lines.append(summary)
-            lines.append("")
-        }
 
         if let cleaned = cleanText?.trimmingCharacters(in: .whitespacesAndNewlines), !cleaned.isEmpty {
             lines.append("## Cleaned Transcript")

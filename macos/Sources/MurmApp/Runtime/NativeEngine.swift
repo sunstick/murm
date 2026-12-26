@@ -341,7 +341,6 @@ final class NativeEngine: @unchecked Sendable {
             segments: [],
             rawText: "",
             cleanText: nil,
-            summaryText: nil,
             asrModel: config.asrModelRepo,
             llmModel: nil
         )
@@ -476,98 +475,6 @@ final class NativeEngine: @unchecked Sendable {
                 domain: "MurmLongSession",
                 code: 3,
                 userInfo: [NSLocalizedDescriptionKey: "Failed to save cleaned transcript."]
-            )
-        }
-        return updated
-    }
-
-    func summarizeLongSession(
-        id: String,
-        onProgress: (@Sendable (String) -> Void)? = nil
-    ) async throws -> LongRecordingRecord {
-        guard let record = store.getLongSession(id: id) else {
-            throw NSError(
-                domain: "MurmLongSession",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Session not found."]
-            )
-        }
-
-        let sourceText: String
-        let sourceSegments: [TranscriptSegment]
-        if let clean = record.cleanText?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
-            sourceText = clean
-            sourceSegments = []
-        } else {
-            sourceText = record.rawText
-            sourceSegments = record.segments
-        }
-
-        let chunks = Prompts.chunkLongText(
-            segments: sourceSegments,
-            rawText: sourceText,
-            maxChars: 1800
-        )
-        guard !chunks.isEmpty else {
-            throw NSError(
-                domain: "MurmLongSession",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "No transcript text to summarize."]
-            )
-        }
-
-        let dictRows = await store.listTermsAsync()
-        let llmTerms = Prompts.formatGlossaryEntries(dictRows)
-
-        try await llm.ensureStarted(warmTerms: llmTerms) { msg in
-            if !msg.isEmpty { onProgress?(msg) }
-        }
-
-        let summaryText: String
-        if chunks.count == 1 {
-            try Task.checkCancellation()
-            onProgress?("Summarizing…")
-            let res = try await llm.summarizeLongTranscript(
-                transcript: chunks[0],
-                terms: llmTerms,
-                maxTokens: 1024
-            )
-            summaryText = res.cleanText
-        } else {
-            var partials: [String] = []
-            for (index, chunk) in chunks.enumerated() {
-                try Task.checkCancellation()
-                onProgress?("Summarizing part \(index + 1) / \(chunks.count)…")
-                let res = try await llm.summarizeLongTranscript(
-                    transcript: chunk,
-                    terms: llmTerms,
-                    maxTokens: 768
-                )
-                let trimmed = res.cleanText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    partials.append(trimmed)
-                }
-            }
-            try Task.checkCancellation()
-            onProgress?("Combining summary…")
-            let combined = try await llm.reduceLongSummaries(
-                chunkSummaries: partials,
-                terms: llmTerms,
-                maxTokens: 1024
-            )
-            summaryText = combined.cleanText
-        }
-
-        let modelLabel = await llm.displayModelName
-        guard let updated = await store.updateLongSessionPostProcessAsync(
-            id: id,
-            summaryText: summaryText,
-            llmModel: modelLabel
-        ) else {
-            throw NSError(
-                domain: "MurmLongSession",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to save summary."]
             )
         }
         return updated

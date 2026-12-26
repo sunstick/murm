@@ -129,23 +129,52 @@ enum RuntimeChecks {
             ],
             rawText: "First segment about Murm.\nSecond segment about MLX.",
             cleanText: nil,
-            summaryText: nil,
             asrModel: "mlx-community/Qwen3-ASR-1.7B-6bit",
             llmModel: nil
         )
-        await store.upsertLongSessionAsync(rec)
+        let saved = await store.upsertLongSessionAsync(rec)
+        precondition(saved)
         let listed = await store.listLongSessionsAsync()
-        precondition(listed.count == 1 && listed[0].title == "Architecture Sync" && listed[0].segments.count == 2)
+        precondition(
+            listed.count == 1
+                && listed[0].title == "Architecture Sync"
+                && listed[0].segments.count == 2
+                && listed[0].asrModel == "mlx-community/Qwen3-ASR-1.7B-6bit"
+                && listed[0].cleanText == nil
+                && listed[0].llmModel == nil
+        )
+        let fetchedBefore = store.getLongSession(id: rec.id)
+        precondition(
+            fetchedBefore?.asrModel == "mlx-community/Qwen3-ASR-1.7B-6bit"
+                && fetchedBefore?.cleanText == nil
+                && fetchedBefore?.llmModel == nil
+        )
         let updated = await store.updateLongSessionPostProcessAsync(
             id: rec.id,
             cleanText: "Cleaned text here.",
-            summaryText: "### Overview\nSummary here.",
             llmModel: "gemma-4-E4B"
         )
-        precondition(updated?.cleanText == "Cleaned text here." && updated?.summaryText == "### Overview\nSummary here.")
+        precondition(
+            updated?.cleanText == "Cleaned text here."
+                && updated?.asrModel == "mlx-community/Qwen3-ASR-1.7B-6bit"
+                && updated?.llmModel == "gemma-4-E4B"
+        )
+        let listedAfter = await store.listLongSessionsAsync()
+        precondition(
+            listedAfter.count == 1
+                && listedAfter[0].cleanText == "Cleaned text here."
+                && listedAfter[0].asrModel == "mlx-community/Qwen3-ASR-1.7B-6bit"
+                && listedAfter[0].llmModel == "gemma-4-E4B"
+        )
+        let fetchedAfter = store.getLongSession(id: rec.id)
+        precondition(
+            fetchedAfter?.cleanText == "Cleaned text here."
+                && fetchedAfter?.asrModel == "mlx-community/Qwen3-ASR-1.7B-6bit"
+                && fetchedAfter?.llmModel == "gemma-4-E4B"
+        )
         let mdContent = try String(contentsOf: mdURL, encoding: .utf8)
         precondition(mdContent.contains("# Architecture Sync"))
-        precondition(mdContent.contains("## Summary"))
+        precondition(!mdContent.contains("## Summary"))
         precondition(mdContent.contains("## Cleaned Transcript"))
         precondition(mdContent.contains("[00:00 - 00:25]"))
         let renamed = await store.renameLongSessionAsync(id: rec.id, title: "Updated Title")
@@ -168,7 +197,6 @@ enum RuntimeChecks {
             ],
             rawText: "Intro before main sync.",
             cleanText: nil,
-            summaryText: nil,
             asrModel: "mlx-community/Qwen3-ASR-1.7B-6bit",
             llmModel: nil
         )
@@ -198,7 +226,7 @@ enum RuntimeChecks {
             let slowRecord = LongRecordingRecord(
                 id: slowID, title: "Slow Reconnect Stop", createdAt: 1_797_600_000, updatedAt: 1_797_600_000,
                 durationS: 0, status: "recording", audioPath: slowAudioURL.path, markdownPath: slowMDURL.path,
-                segments: [], rawText: "", cleanText: nil, summaryText: nil, asrModel: "test", llmModel: nil
+                segments: [], rawText: "", cleanText: nil, asrModel: "test", llmModel: nil
             )
             let slowSession = LongRecordingSession(
                 config: MurmConfig(), store: store, asr: asrStub, record: slowRecord, wavWriter: slowWriter, ws: nil,
@@ -237,7 +265,7 @@ enum RuntimeChecks {
             let pauseRecord = LongRecordingRecord(
                 id: pauseID, title: "Slow Reconnect Pause", createdAt: 1_797_600_100, updatedAt: 1_797_600_100,
                 durationS: 0, status: "recording", audioPath: pauseAudioURL.path, markdownPath: pauseMDURL.path,
-                segments: [], rawText: "", cleanText: nil, summaryText: nil, asrModel: "test", llmModel: nil
+                segments: [], rawText: "", cleanText: nil, asrModel: "test", llmModel: nil
             )
             let pauseSession = LongRecordingSession(
                 config: MurmConfig(), store: store, asr: asrStub, record: pauseRecord, wavWriter: pauseWriter, ws: nil,
@@ -274,7 +302,7 @@ enum RuntimeChecks {
                 id: id48, title: "48kHz Clip", createdAt: 1_797_600_200, updatedAt: 1_797_600_201,
                 durationS: 1.0, status: "completed", audioPath: audio48URL.path, markdownPath: md48URL.path,
                 segments: [TranscriptSegment(id: 0, startS: 0, endS: 1.0, text: "48k clip")],
-                rawText: "48k clip", cleanText: nil, summaryText: nil, asrModel: "test", llmModel: nil
+                rawText: "48k clip", cleanText: nil, asrModel: "test", llmModel: nil
             )
             _ = await store.upsertLongSessionAsync(rec48)
             let beforeFolders = Set(((try? FileManager.default.contentsOfDirectory(atPath: store.transcriptsRootURL.path)) ?? []))
@@ -307,7 +335,7 @@ enum RuntimeChecks {
             let truncRec = LongRecordingRecord(
                 id: truncID, title: "Truncated", createdAt: 1_797_600_250, updatedAt: 1_797_600_251,
                 durationS: 0.5, status: "interrupted", audioPath: truncAudioURL.path, markdownPath: truncMDURL.path,
-                segments: [], rawText: "trunc", cleanText: nil, summaryText: nil, asrModel: "test", llmModel: nil
+                segments: [], rawText: "trunc", cleanText: nil, asrModel: "test", llmModel: nil
             )
             _ = await store.upsertLongSessionAsync(truncRec)
             var truncThrew = false
@@ -385,6 +413,165 @@ enum RuntimeChecks {
         let deletedEarlier = await store.deleteLongSessionAsync(id: earlier.id)
         let deleted = await store.deleteLongSessionAsync(id: rec.id)
         precondition(deletedCombined && deletedEarlier && deleted && !FileManager.default.fileExists(atPath: mdURL.path))
+
+        // Legacy v0.5.0 schema backward-compatibility check (summary_text column still present)
+        do {
+            let legacyRoot = tmpRoot.appendingPathComponent("legacy", isDirectory: true)
+            let legacyID = "2026-12-16_08-00-00_legacy"
+            let legacyFolder = legacyRoot.appendingPathComponent("transcripts/\(legacyID)", isDirectory: true)
+            try FileManager.default.createDirectory(at: legacyFolder, withIntermediateDirectories: true)
+            let legacyAudioURL = legacyFolder.appendingPathComponent("audio.wav")
+            let legacyMDURL = legacyFolder.appendingPathComponent("transcript.md")
+            try wavData.write(to: legacyAudioURL)
+            let legacyInitialMD = """
+            # Legacy Session
+
+            ## Summary
+
+            Legacy summary content
+
+            ## Transcript
+
+            Legacy raw text.
+            """
+            try legacyInitialMD.write(to: legacyMDURL, atomically: true, encoding: .utf8)
+
+            let legacyDBURL = legacyRoot.appendingPathComponent("legacy.db")
+            var legacyRawDB: OpaquePointer?
+            precondition(sqlite3_open(legacyDBURL.path, &legacyRawDB) == SQLITE_OK && legacyRawDB != nil)
+            defer { sqlite3_close(legacyRawDB) }
+            let legacyDDL = """
+            CREATE TABLE long_sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                duration_s REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'recording',
+                audio_path TEXT NOT NULL,
+                markdown_path TEXT NOT NULL,
+                segments_json TEXT NOT NULL DEFAULT '[]',
+                raw_text TEXT NOT NULL DEFAULT '',
+                clean_text TEXT,
+                summary_text TEXT,
+                asr_model TEXT NOT NULL DEFAULT '',
+                llm_model TEXT
+            );
+            """
+            precondition(sqlite3_exec(legacyRawDB, legacyDDL, nil, nil, nil) == SQLITE_OK)
+            let insertSQL = """
+            INSERT INTO long_sessions (
+                id, title, created_at, updated_at, duration_s, status,
+                audio_path, markdown_path, segments_json, raw_text,
+                clean_text, summary_text, asr_model, llm_model
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
+            """
+            var insStmt: OpaquePointer?
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            precondition(sqlite3_prepare_v2(legacyRawDB, insertSQL, -1, &insStmt, nil) == SQLITE_OK && insStmt != nil)
+            sqlite3_bind_text(insStmt, 1, legacyID, -1, transient)
+            sqlite3_bind_text(insStmt, 2, "Legacy Session", -1, transient)
+            sqlite3_bind_double(insStmt, 3, 1_797_400_000)
+            sqlite3_bind_double(insStmt, 4, 1_797_400_010)
+            sqlite3_bind_double(insStmt, 5, 10)
+            sqlite3_bind_text(insStmt, 6, "completed", -1, transient)
+            sqlite3_bind_text(insStmt, 7, legacyAudioURL.path, -1, transient)
+            sqlite3_bind_text(insStmt, 8, legacyMDURL.path, -1, transient)
+            sqlite3_bind_text(insStmt, 9, "[]", -1, transient)
+            sqlite3_bind_text(insStmt, 10, "Legacy raw text.", -1, transient)
+            sqlite3_bind_text(insStmt, 11, "Legacy summary content", -1, transient)
+            sqlite3_bind_text(insStmt, 12, "legacy-asr", -1, transient)
+            precondition(sqlite3_step(insStmt) == SQLITE_DONE)
+            sqlite3_finalize(insStmt)
+
+            // 1. Opening and reading legacy DB decodes cleanly and leaves pre-existing transcript.md untouched
+            let legacyStore = MurmStore(dbURL: legacyDBURL)
+            let legacyListed = await legacyStore.listLongSessionsAsync()
+            precondition(
+                legacyListed.count == 1
+                    && legacyListed[0].id == legacyID
+                    && legacyListed[0].asrModel == "legacy-asr"
+                    && legacyListed[0].llmModel == nil
+            )
+            let legacyFetched = legacyStore.getLongSession(id: legacyID)
+            precondition(legacyFetched?.asrModel == "legacy-asr" && legacyFetched?.llmModel == nil)
+            let mdBeforeUpdate = try String(contentsOf: legacyMDURL, encoding: .utf8)
+            precondition(mdBeforeUpdate.contains("## Summary"))
+
+            // 2. Updating post-process and renaming succeed and persist cleanly
+            let legacyUpdated = await legacyStore.updateLongSessionPostProcessAsync(
+                id: legacyID,
+                cleanText: "Legacy cleaned.",
+                llmModel: "legacy-llm"
+            )
+            precondition(legacyUpdated != nil)
+            let legacyRenamed = await legacyStore.renameLongSessionAsync(id: legacyID, title: "Legacy Renamed")
+            precondition(legacyRenamed != nil)
+            let legacyListedAfter = await legacyStore.listLongSessionsAsync()
+            let legacyMatch = legacyListedAfter.first(where: { $0.id == legacyID })
+            precondition(
+                legacyMatch?.title == "Legacy Renamed"
+                    && legacyMatch?.cleanText == "Legacy cleaned."
+                    && legacyMatch?.asrModel == "legacy-asr"
+                    && legacyMatch?.llmModel == "legacy-llm"
+            )
+            let legacyFetchedAfter = legacyStore.getLongSession(id: legacyID)
+            precondition(
+                legacyFetchedAfter?.title == "Legacy Renamed"
+                    && legacyFetchedAfter?.cleanText == "Legacy cleaned."
+                    && legacyFetchedAfter?.asrModel == "legacy-asr"
+                    && legacyFetchedAfter?.llmModel == "legacy-llm"
+            )
+
+            // 3. Inserting a new session into the legacy DB succeeds with NULL llm_model
+            let secondID = "2026-12-16_09-00-00_second"
+            let (_, secondAudioURL, secondMDURL) = try legacyStore.prepareLongSessionDirectory(sessionID: secondID)
+            try wavData.write(to: secondAudioURL)
+            let secondRec = LongRecordingRecord(
+                id: secondID,
+                title: "Second New Session",
+                createdAt: 1_797_403_600,
+                updatedAt: 1_797_403_610,
+                durationS: 10,
+                status: "completed",
+                audioPath: secondAudioURL.path,
+                markdownPath: secondMDURL.path,
+                segments: [],
+                rawText: "New raw text.",
+                cleanText: nil,
+                asrModel: "new-asr",
+                llmModel: nil
+            )
+            let secondSaved = await legacyStore.upsertLongSessionAsync(secondRec)
+            precondition(secondSaved)
+            let secondListed = await legacyStore.listLongSessionsAsync().first(where: { $0.id == secondID })
+            let secondFetched = legacyStore.getLongSession(id: secondID)
+            precondition(secondListed?.asrModel == "new-asr" && secondListed?.llmModel == nil)
+            precondition(secondFetched?.asrModel == "new-asr" && secondFetched?.llmModel == nil)
+
+            // 4. Raw SQLite confirms legacy summary_text survived untouched and new row has SQLITE_NULL
+            var qStmt: OpaquePointer?
+            let querySQL = "SELECT summary_text FROM long_sessions WHERE id = ?"
+            precondition(sqlite3_prepare_v2(legacyRawDB, querySQL, -1, &qStmt, nil) == SQLITE_OK && qStmt != nil)
+            defer { sqlite3_finalize(qStmt) }
+            sqlite3_bind_text(qStmt, 1, legacyID, -1, transient)
+            precondition(sqlite3_step(qStmt) == SQLITE_ROW)
+            precondition(sqlite3_column_type(qStmt, 0) == SQLITE_TEXT)
+            let survivingSummary = String(cString: sqlite3_column_text(qStmt, 0))
+            precondition(survivingSummary == "Legacy summary content")
+
+            sqlite3_reset(qStmt)
+            sqlite3_clear_bindings(qStmt)
+            sqlite3_bind_text(qStmt, 1, secondID, -1, transient)
+            precondition(sqlite3_step(qStmt) == SQLITE_ROW)
+            precondition(sqlite3_column_type(qStmt, 0) == SQLITE_NULL)
+
+            // 5. Rewritten transcript.md reflects new title/cleaned text and omits ## Summary
+            let mdAfterUpdate = try String(contentsOf: legacyMDURL, encoding: .utf8)
+            precondition(mdAfterUpdate.contains("# Legacy Renamed"))
+            precondition(mdAfterUpdate.contains("## Cleaned Transcript"))
+            precondition(!mdAfterUpdate.contains("## Summary"))
+        }
 
         print("Pipeline, glossary guard, snippets, metrics, and long recording checks passed")
     }

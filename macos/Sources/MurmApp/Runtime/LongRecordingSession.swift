@@ -980,7 +980,6 @@ enum LongSessionCombiner {
                 segments: combinedSegments,
                 rawText: combinedRaw,
                 cleanText: nil,
-                summaryText: nil,
                 asrModel: asrModel,
                 llmModel: nil
             )

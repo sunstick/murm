@@ -99,7 +99,6 @@ final class MurmStore: @unchecked Sendable {
             segments_json TEXT NOT NULL DEFAULT '[]',
             raw_text TEXT NOT NULL DEFAULT '',
             clean_text TEXT,
-            summary_text TEXT,
             asr_model TEXT NOT NULL DEFAULT '',
             llm_model TEXT
         );
@@ -840,7 +839,6 @@ final class MurmStore: @unchecked Sendable {
     func updateLongSessionPostProcessAsync(
         id: String,
         cleanText: String? = nil,
-        summaryText: String? = nil,
         llmModel: String? = nil
     ) async -> LongRecordingRecord? {
         await withCheckedContinuation { cont in
@@ -850,7 +848,6 @@ final class MurmStore: @unchecked Sendable {
                     return
                 }
                 if let cleanText { record.cleanText = cleanText }
-                if let summaryText { record.summaryText = summaryText }
                 if let llmModel, !llmModel.isEmpty { record.llmModel = llmModel }
                 record.updatedAt = Date().timeIntervalSince1970
                 do {
@@ -919,8 +916,8 @@ final class MurmStore: @unchecked Sendable {
         INSERT INTO long_sessions (
             id, title, created_at, updated_at, duration_s, status,
             audio_path, markdown_path, segments_json, raw_text,
-            clean_text, summary_text, asr_model, llm_model
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            clean_text, asr_model, llm_model
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             updated_at = excluded.updated_at,
@@ -931,7 +928,6 @@ final class MurmStore: @unchecked Sendable {
             segments_json = excluded.segments_json,
             raw_text = excluded.raw_text,
             clean_text = excluded.clean_text,
-            summary_text = excluded.summary_text,
             asr_model = excluded.asr_model,
             llm_model = excluded.llm_model
         """
@@ -956,16 +952,11 @@ final class MurmStore: @unchecked Sendable {
         } else {
             sqlite3_bind_null(stmt, 11)
         }
-        if let summary = record.summaryText {
-            sqlite3_bind_text(stmt, 12, summary, -1, Self.SQLITE_TRANSIENT)
-        } else {
-            sqlite3_bind_null(stmt, 12)
-        }
-        sqlite3_bind_text(stmt, 13, record.asrModel, -1, Self.SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 12, record.asrModel, -1, Self.SQLITE_TRANSIENT)
         if let llmModel = record.llmModel {
-            sqlite3_bind_text(stmt, 14, llmModel, -1, Self.SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 13, llmModel, -1, Self.SQLITE_TRANSIENT)
         } else {
-            sqlite3_bind_null(stmt, 14)
+            sqlite3_bind_null(stmt, 13)
         }
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw sqliteErrorLocked(db, context: "upsert long_sessions")
@@ -999,7 +990,7 @@ final class MurmStore: @unchecked Sendable {
         let sql = """
         SELECT id, title, created_at, updated_at, duration_s, status,
                audio_path, markdown_path, segments_json, raw_text,
-               clean_text, summary_text, asr_model, llm_model
+               clean_text, asr_model, llm_model
         FROM long_sessions
         ORDER BY created_at DESC
         LIMIT ?
@@ -1019,7 +1010,7 @@ final class MurmStore: @unchecked Sendable {
         let sql = """
         SELECT id, title, created_at, updated_at, duration_s, status,
                audio_path, markdown_path, segments_json, raw_text,
-               clean_text, summary_text, asr_model, llm_model
+               clean_text, asr_model, llm_model
         FROM long_sessions
         WHERE id = ?
         LIMIT 1
@@ -1048,9 +1039,8 @@ final class MurmStore: @unchecked Sendable {
             segments: segs,
             rawText: columnText(stmt, 9),
             cleanText: columnOptionalText(stmt, 10),
-            summaryText: columnOptionalText(stmt, 11),
-            asrModel: columnText(stmt, 12),
-            llmModel: columnOptionalText(stmt, 13)
+            asrModel: columnText(stmt, 11),
+            llmModel: columnOptionalText(stmt, 12)
         )
     }
 }

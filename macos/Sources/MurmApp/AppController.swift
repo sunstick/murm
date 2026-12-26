@@ -1219,7 +1219,7 @@ final class AppController: ObservableObject {
     ) async -> LongRecordingRecord? {
         let uniqueIDs = Array(Set(ids))
         if uniqueIDs.contains(where: { longPostProcessStatusByID[$0] != nil }) {
-            showErrorToast("Wait for LLM cleanup/summary to finish before combining")
+            showErrorToast("Wait for LLM cleanup to finish before combining")
             return nil
         }
         do {
@@ -1255,25 +1255,6 @@ final class AppController: ObservableObject {
         } catch {
             lastError = error.localizedDescription
             showErrorToast("Cleanup failed: \(error.localizedDescription)")
-        }
-    }
-
-    func summarizeLongSession(id: String) async {
-        guard longPostProcessStatusByID[id] == nil else { return }
-        longPostProcessStatusByID[id] = "Preparing LLM…"
-        defer { longPostProcessStatusByID.removeValue(forKey: id) }
-
-        do {
-            let updated = try await engine.summarizeLongSession(id: id) { [weak self] status in
-                Task { @MainActor in
-                    self?.longPostProcessStatusByID[id] = status
-                }
-            }
-            upsertLongSessionInList(updated)
-            await refreshStatus()
-        } catch {
-            lastError = error.localizedDescription
-            showErrorToast("Summary failed: \(error.localizedDescription)")
         }
     }
 

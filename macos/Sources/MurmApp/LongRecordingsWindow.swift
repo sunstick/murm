@@ -3,7 +3,7 @@ import AVFoundation
 import SwiftUI
 
 /// Dedicated native macOS window for viewing live and archived Long Recording sessions,
-/// timestamped transcripts, audio playback, and one-click LLM cleanup & summary.
+/// timestamped transcripts, audio playback, and one-click LLM cleanup.
 @MainActor
 final class LongRecordingsWindowController {
     private var window: NSWindow?
@@ -92,7 +92,6 @@ private final class LongAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDe
 private enum SessionDetailTab: String, CaseIterable, Identifiable {
     case transcript = "Transcript"
     case cleaned = "Cleaned"
-    case summary = "Summary"
     var id: String { rawValue }
 }
 
@@ -293,9 +292,6 @@ struct LongRecordingsView: View {
                 if let clean = session.cleanText, !clean.isEmpty {
                     pillBadge("Clean", color: .cyan)
                 }
-                if let sum = session.summaryText, !sum.isEmpty {
-                    pillBadge("Summary", color: .purple)
-                }
             }
         }
         .padding(.vertical, 3)
@@ -459,7 +455,7 @@ struct LongRecordingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 260)
+                .frame(width: 180)
 
                 Spacer()
 
@@ -482,19 +478,6 @@ struct LongRecordingsView: View {
                             systemImage: "sparkles"
                         )
                     }
-                    .controlSize(.small)
-
-                    Button {
-                        Task {
-                            await controller.summarizeLongSession(id: session.id)
-                            ui.activeTab = .summary
-                        }
-                    } label: {
-                        Label(
-                            (session.summaryText?.isEmpty == false) ? "Re-summarize" : "Summarize",
-                            systemImage: "list.bullet.rectangle"
-                        )
-                    }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 }
@@ -510,8 +493,6 @@ struct LongRecordingsView: View {
                 transcriptTab(for: session, isLiveSession: isLiveSession)
             case .cleaned:
                 cleanedTab(for: session, isLiveSession: isLiveSession, isRunning: postStatus != nil)
-            case .summary:
-                summaryTab(for: session, isLiveSession: isLiveSession, isRunning: postStatus != nil)
             }
         }
     }
@@ -641,58 +622,6 @@ struct LongRecordingsView: View {
                             Task { await controller.cleanupLongSession(id: session.id) }
                         } label: {
                             Label("Clean with LLM", systemImage: "sparkles")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(isRunning)
-                    }
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-    }
-
-    private func summaryTab(for session: LongRecordingRecord, isLiveSession: Bool, isRunning: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let summary = session.summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-                ScrollView {
-                    Text(LocalizedStringKey(summary))
-                        .font(.system(size: 13.5))
-                        .lineSpacing(4)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(18)
-                }
-                Divider()
-                HStack {
-                    Spacer()
-                    Button {
-                        copyWithFeedback(summary, badge: "Copied Summary")
-                    } label: {
-                        Label("Copy Summary", systemImage: "doc.on.doc")
-                    }
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
-            } else {
-                VStack(spacing: 10) {
-                    Spacer()
-                    Image(systemName: "list.bullet.rectangle")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.purple.opacity(0.8))
-                    Text("No summary generated yet")
-                        .font(.system(size: 13.5, weight: .semibold))
-                    Text("Generate an overview, key points, and action items locally using your configured LLM (automatically chunked for long recordings).")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 380)
-                    if !isLiveSession && !session.rawText.isEmpty {
-                        Button {
-                            Task { await controller.summarizeLongSession(id: session.id) }
-                        } label: {
-                            Label("Generate Summary", systemImage: "list.bullet.rectangle")
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(isRunning)
