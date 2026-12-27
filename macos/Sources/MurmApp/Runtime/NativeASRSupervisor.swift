@@ -29,6 +29,11 @@ actor NativeASRSupervisor {
     private var lastUsedAt: Date = .distantPast
     private var activeSessions: Int = 0
     private var startTask: Task<Endpoint, Error>?
+    private var generation: UInt64 = 0
+    private var stopTask: Task<Void, Never>?
+    private var nextStartToken: UInt64 = 0
+    private var activeStartToken: UInt64 = 0
+    private var startWaiters: [UUID: StartWaiterBox] = [:]
 
     // Updated synchronously right after `proc.run()` so `applicationWillTerminate` never misses a PID.
     private let livePID = OSAllocatedUnfairLock(initialState: Int32(0))
@@ -52,8 +57,15 @@ actor NativeASRSupervisor {
     }
 
     var isRunning: Bool {
-        guard let proc = process, proc.isRunning, endpoint != nil else { return false }
+        guard stopTask == nil, let proc = process, proc.isRunning, endpoint != nil else { return false }
         return true
+    }
+
+    var activeSessionCount: Int { activeSessions }
+    var startWaiterCount: Int { startWaiters.count }
+
+    func debugSetLastUsedAt(_ date: Date) {
+        lastUsedAt = date
     }
 
     func beginSession() {
@@ -77,7 +89,7 @@ actor NativeASRSupervisor {
 
     /// Atomically stops ASR only if truly idle and no dictation session is active (prevents TOCTOU race).
     func stopIfIdle(olderThan seconds: Double) async {
-        guard seconds > 0, isRunning, activeSessions == 0, startTask == nil else { return }
+        guard seconds > 0, isRunning, activeSessions == 0, startTask == nil, stopTask == nil else { return }
         if idleSeconds() > seconds {
             await stop()
         }
@@ -113,31 +125,97 @@ actor NativeASRSupervisor {
     }
 
     func ensureStarted(onStatus: (@Sendable (String) -> Void)? = nil) async throws -> Endpoint {
+        while let stopping = stopTask {
+            await stopping.value
+            try Task.checkCancellation()
+        }
+        try Task.checkCancellation()
+
         if isRunning, let ep = endpoint {
             lastUsedAt = Date()
             return ep
         }
-        if let existing = startTask {
-            return try await existing.value
+        if startTask != nil {
+            let expectedGen = generation
+            let token = activeStartToken
+            let waiter = StartWaiterBox()
+            startWaiters[waiter.id] = waiter
+            try await waitForStart(token: token, waiter: waiter)
+            try Task.checkCancellation()
+            guard generation == expectedGen, stopTask == nil, isRunning, let liveEP = endpoint else {
+                throw CancellationError()
+            }
+            lastUsedAt = Date()
+            return liveEP
         }
 
+        let launchGen = generation
+        nextStartToken &+= 1
+        let token = nextStartToken
+        let waiter = StartWaiterBox()
         let task = Task<Endpoint, Error> {
-            try await self.launchProcess(onStatus: onStatus)
+            do {
+                let ep = try await self.launchProcess(launchGen: launchGen, onStatus: onStatus)
+                self.finishStart(token: token, result: .success(()))
+                return ep
+            } catch {
+                self.finishStart(token: token, result: .failure(error))
+                throw error
+            }
         }
         self.startTask = task
-        do {
-            let ep = try await task.value
-            self.startTask = nil
-            return ep
-        } catch {
-            self.startTask = nil
-            throw error
+        self.activeStartToken = token
+        self.startWaiters = [waiter.id: waiter]
+
+        try await waitForStart(token: token, waiter: waiter)
+        try Task.checkCancellation()
+        guard generation == launchGen, stopTask == nil, isRunning, let liveEP = endpoint else {
+            throw CancellationError()
+        }
+        lastUsedAt = Date()
+        return liveEP
+    }
+
+    private func waitForStart(token: UInt64, waiter: StartWaiterBox) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                _ = waiter.attach(cont)
+            }
+        } onCancel: {
+            waiter.finish(.failure(CancellationError()))
+            Task {
+                await self.cancelStartWaiter(token: token, waiterID: waiter.id)
+            }
         }
     }
 
-    private func launchProcess(onStatus: (@Sendable (String) -> Void)?) async throws -> Endpoint {
-        cleanupExitedProcess()
-        try Task.checkCancellation()
+    private func cancelStartWaiter(token: UInt64, waiterID: UUID) {
+        guard activeStartToken == token else { return }
+        startWaiters.removeValue(forKey: waiterID)
+        if startWaiters.isEmpty {
+            _ = beginStop(gracefulShutdown: false)
+        }
+    }
+
+    private func finishStart(token: UInt64, result: Result<Void, Error>) {
+        guard activeStartToken == token else { return }
+        startTask = nil
+        activeStartToken = 0
+        let waiters = Array(startWaiters.values)
+        startWaiters.removeAll()
+        for waiter in waiters {
+            waiter.finish(result)
+        }
+    }
+
+    private func launchProcess(
+        launchGen: UInt64,
+        onStatus: (@Sendable (String) -> Void)?
+    ) async throws -> Endpoint {
+        cleanupExitedProcessIfNeeded(matchingGeneration: launchGen)
+        guard generation == launchGen, stopTask == nil, !Task.isCancelled else {
+            throw CancellationError()
+        }
 
         guard let binaryURL = config.resolveASRBinary() else {
             throw NSError(
@@ -151,7 +229,9 @@ actor NativeASRSupervisor {
             repo: config.asrModelRepo,
             onStatus: onStatus
         )
-        try Task.checkCancellation()
+        guard generation == launchGen, stopTask == nil, !Task.isCancelled else {
+            throw CancellationError()
+        }
 
         onStatus?("Loading \(shortName(config.asrModelRepo))…")
 
@@ -186,22 +266,53 @@ actor NativeASRSupervisor {
             }
         }
 
-        try Task.checkCancellation()
+        guard generation == launchGen, stopTask == nil, !Task.isCancelled else {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+            throw CancellationError()
+        }
         try proc.run()
+        let spawnedPID = proc.processIdentifier
+        guard generation == launchGen, stopTask == nil, !Task.isCancelled else {
+            await Self.terminateDetached(
+                proc: proc,
+                inPipe: inPipe,
+                outPipe: outPipe,
+                errPipe: errPipe,
+                gracefulShutdown: false
+            )
+            onStatus?("")
+            throw CancellationError()
+        }
         self.process = proc
         self.stdinPipe = inPipe
         self.stdoutPipe = outPipe
         self.stderrPipe = errPipe
-        livePID.withLock { $0 = proc.processIdentifier }
+        livePID.withLock { $0 = spawnedPID }
 
         let readyLine: String
         do {
             readyLine = try await readFirstLine(from: outPipe.fileHandleForReading, timeoutSeconds: 60)
-            try Task.checkCancellation()
+            guard generation == launchGen, stopTask == nil, !Task.isCancelled else {
+                throw CancellationError()
+            }
         } catch {
-            await forceKill()
+            if let owned = detachOwnedProcess(matchingGeneration: launchGen) {
+                await Self.terminateDetached(
+                    proc: owned.proc,
+                    inPipe: owned.inPipe,
+                    outPipe: owned.outPipe,
+                    errPipe: owned.errPipe,
+                    gracefulShutdown: false
+                )
+                clearLivePID(ifMatches: owned.pid)
+            }
             onStatus?("")
-            if error is CancellationError { throw error }
+            if error is CancellationError || generation != launchGen || stopTask != nil {
+                throw CancellationError()
+            }
             let errTail = stderrBuffer.tail()
             throw NSError(
                 domain: "MurmASR",
@@ -224,8 +335,20 @@ actor NativeASRSupervisor {
               let host = event["host"] as? String,
               let port = event["port"] as? Int
         else {
-            await forceKill()
+            if let owned = detachOwnedProcess(matchingGeneration: launchGen) {
+                await Self.terminateDetached(
+                    proc: owned.proc,
+                    inPipe: owned.inPipe,
+                    outPipe: owned.outPipe,
+                    errPipe: owned.errPipe,
+                    gracefulShutdown: false
+                )
+                clearLivePID(ifMatches: owned.pid)
+            }
             onStatus?("")
+            if generation != launchGen || stopTask != nil || Task.isCancelled {
+                throw CancellationError()
+            }
             let errTail = stderrBuffer.tail()
             throw NSError(
                 domain: "MurmASR",
@@ -234,7 +357,22 @@ actor NativeASRSupervisor {
             )
         }
 
-        let serverPID = (event["server_pid"] as? Int).map(Int32.init) ?? proc.processIdentifier
+        guard generation == launchGen, stopTask == nil, !Task.isCancelled else {
+            if let owned = detachOwnedProcess(matchingGeneration: launchGen) {
+                await Self.terminateDetached(
+                    proc: owned.proc,
+                    inPipe: owned.inPipe,
+                    outPipe: owned.outPipe,
+                    errPipe: owned.errPipe,
+                    gracefulShutdown: false
+                )
+                clearLivePID(ifMatches: owned.pid)
+            }
+            onStatus?("")
+            throw CancellationError()
+        }
+
+        let serverPID = (event["server_pid"] as? Int).map(Int32.init) ?? spawnedPID
         let modelName = (event["model_name"] as? String) ?? config.asrModelRepo
         let startupS = (event["startup_s"] as? Double) ?? 0.0
 
@@ -252,55 +390,143 @@ actor NativeASRSupervisor {
     }
 
     func stop() async {
-        if let pending = startTask {
-            pending.cancel()
-            _ = try? await pending.value
-            startTask = nil
-        }
-        guard let proc = process else {
-            cleanupExitedProcess()
-            return
-        }
-        if proc.isRunning, let inPipe = stdinPipe {
-            if let cmd = "{\"command\":\"shutdown\"}\n".data(using: .utf8) {
-                try? inPipe.fileHandleForWriting.write(contentsOf: cmd)
-            }
-            let deadline = Date().addingTimeInterval(2.5)
-            while proc.isRunning && Date() < deadline {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-        }
-        if proc.isRunning {
-            await forceKill()
-        } else {
-            cleanupExitedProcess()
-        }
+        await beginStop(gracefulShutdown: true).value
     }
 
-    private func forceKill() async {
-        if let proc = process, proc.isRunning {
-            proc.terminate()
-            let deadline = Date().addingTimeInterval(1.5)
-            while proc.isRunning && Date() < deadline {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-            if proc.isRunning {
-                kill(proc.processIdentifier, SIGKILL)
-            }
+    private func beginStop(gracefulShutdown: Bool) -> Task<Void, Never> {
+        if let existing = stopTask {
+            return existing
         }
-        cleanupExitedProcess()
-    }
+        generation &+= 1
+        let stopGen = generation
 
-    private func cleanupExitedProcess() {
-        stdoutPipe?.fileHandleForReading.readabilityHandler = nil
-        stderrPipe?.fileHandleForReading.readabilityHandler = nil
-        try? stdinPipe?.fileHandleForWriting.close()
+        let waiters = Array(startWaiters.values)
+        startWaiters.removeAll()
+        let pendingStart = startTask
+        startTask = nil
+        activeStartToken = 0
+        pendingStart?.cancel()
+        for waiter in waiters {
+            waiter.finish(.failure(CancellationError()))
+        }
+
+        let proc = process
+        let inPipe = stdinPipe
+        let outPipe = stdoutPipe
+        let errPipe = stderrPipe
+        let stoppedPID = proc?.processIdentifier ?? 0
         process = nil
         stdinPipe = nil
         stdoutPipe = nil
         stderrPipe = nil
         endpoint = nil
-        livePID.withLock { $0 = 0 }
+
+        let task = Task.detached(priority: .userInitiated) {
+            if let pendingStart {
+                _ = try? await pendingStart.value
+            }
+            await Self.terminateDetached(
+                proc: proc,
+                inPipe: inPipe,
+                outPipe: outPipe,
+                errPipe: errPipe,
+                gracefulShutdown: gracefulShutdown
+            )
+            await self.finishStop(stopGen: stopGen, stoppedPID: stoppedPID)
+        }
+        stopTask = task
+        return task
+    }
+
+    private func finishStop(stopGen: UInt64, stoppedPID: Int32) {
+        clearLivePID(ifMatches: stoppedPID)
+        if generation == stopGen {
+            stopTask = nil
+        }
+    }
+
+    private func detachOwnedProcess(
+        matchingGeneration launchGen: UInt64
+    ) -> (proc: Process?, inPipe: Pipe?, outPipe: Pipe?, errPipe: Pipe?, pid: Int32)? {
+        guard generation == launchGen, stopTask == nil else { return nil }
+        let proc = process
+        let inPipe = stdinPipe
+        let outPipe = stdoutPipe
+        let errPipe = stderrPipe
+        let pid = proc?.processIdentifier ?? 0
+        process = nil
+        stdinPipe = nil
+        stdoutPipe = nil
+        stderrPipe = nil
+        endpoint = nil
+        return (proc, inPipe, outPipe, errPipe, pid)
+    }
+
+    private func cleanupExitedProcessIfNeeded(matchingGeneration launchGen: UInt64) {
+        guard generation == launchGen, stopTask == nil else { return }
+        if let proc = process, proc.isRunning { return }
+        let pid = process?.processIdentifier ?? 0
+        stdoutPipe?.fileHandleForReading.readabilityHandler = nil
+        stderrPipe?.fileHandleForReading.readabilityHandler = nil
+        try? stdinPipe?.fileHandleForWriting.close()
+        try? stdoutPipe?.fileHandleForReading.close()
+        try? stderrPipe?.fileHandleForReading.close()
+        process = nil
+        stdinPipe = nil
+        stdoutPipe = nil
+        stderrPipe = nil
+        endpoint = nil
+        clearLivePID(ifMatches: pid)
+    }
+
+    private func clearLivePID(ifMatches pid: Int32) {
+        guard pid > 0 else { return }
+        livePID.withLock { current in
+            if current == pid {
+                current = 0
+            }
+        }
+    }
+
+    private static func terminateDetached(
+        proc: Process?,
+        inPipe: Pipe?,
+        outPipe: Pipe?,
+        errPipe: Pipe?,
+        gracefulShutdown: Bool
+    ) async {
+        await Task.detached(priority: .userInitiated) {
+            if let proc, proc.isRunning {
+                if gracefulShutdown, let inPipe {
+                    if let cmd = "{\"command\":\"shutdown\"}\n".data(using: .utf8) {
+                        try? inPipe.fileHandleForWriting.write(contentsOf: cmd)
+                    }
+                    let deadline = Date().addingTimeInterval(2.5)
+                    while proc.isRunning && Date() < deadline {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                }
+                if proc.isRunning {
+                    proc.terminate()
+                    let deadline = Date().addingTimeInterval(1.5)
+                    while proc.isRunning && Date() < deadline {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    if proc.isRunning {
+                        kill(proc.processIdentifier, SIGKILL)
+                        let killDeadline = Date().addingTimeInterval(1.0)
+                        while proc.isRunning && Date() < killDeadline {
+                            try? await Task.sleep(nanoseconds: 25_000_000)
+                        }
+                    }
+                }
+            }
+            outPipe?.fileHandleForReading.readabilityHandler = nil
+            errPipe?.fileHandleForReading.readabilityHandler = nil
+            try? inPipe?.fileHandleForWriting.close()
+            try? outPipe?.fileHandleForReading.close()
+            try? errPipe?.fileHandleForReading.close()
+        }.value
     }
 
     // MARK: - Realtime WebSocket API
@@ -565,6 +791,40 @@ actor NativeASRSupervisor {
         } onCancel: {
             state.cancel()
         }
+    }
+}
+
+private final class StartWaiterBox: @unchecked Sendable {
+    let id = UUID()
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private struct State {
+        var finished = false
+        var continuation: CheckedContinuation<Void, Error>?
+    }
+
+    @discardableResult
+    func attach(_ cont: CheckedContinuation<Void, Error>) -> Bool {
+        let shouldResumeCancelled = lock.withLock { s -> Bool in
+            if s.finished { return true }
+            s.continuation = cont
+            return false
+        }
+        if shouldResumeCancelled {
+            cont.resume(throwing: CancellationError())
+            return false
+        }
+        return true
+    }
+
+    func finish(_ result: Result<Void, Error>) {
+        let cont = lock.withLock { s -> CheckedContinuation<Void, Error>? in
+            if s.finished { return nil }
+            s.finished = true
+            let c = s.continuation
+            s.continuation = nil
+            return c
+        }
+        cont?.resume(with: result)
     }
 }
 

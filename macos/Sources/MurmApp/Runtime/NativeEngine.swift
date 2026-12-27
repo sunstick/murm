@@ -41,12 +41,17 @@ final class NativeEngine: @unchecked Sendable {
     }
 
     var initialConfig: MurmConfig { config }
+    var hasWatchdogTask: Bool { watchdogTask != nil }
+    var debugASR: NativeASRSupervisor { asr }
+    var debugLLM: NativeLLMService { llm }
 
     func setLocalLLMModel(repo: String, file: String) async {
-        var updated = MurmConfig.load()
-        updated.llmGGUFRepo = repo
-        updated.llmGGUFFile = file
-        updated.save()
+        do {
+            try MurmConfig.updateLocalLLMModel(repo: repo, file: file)
+        } catch {
+            let nsError = error as NSError
+            fputs("NativeEngine: failed to persist local LLM model (\(nsError.domain) code \(nsError.code)).\n", stderr)
+        }
         await llm.updateLocalModel(repo: repo, file: file)
     }
 
@@ -120,14 +125,22 @@ final class NativeEngine: @unchecked Sendable {
     // MARK: - Idle Watchdog
 
     private func startIdleWatchdog() {
+        let hasASRTimer = config.asrIdleUnloadS > 0
+        let hasLocalLLMTimer = !config.usesRemoteLLMAPI && config.llmIdleUnloadS > 0
+        guard hasASRTimer || hasLocalLLMTimer else { return }
+
         watchdogTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard !Task.isCancelled, let self else { return }
 
                 // Atomic idle check + stop inside each actor prevents TOCTOU races with active sessions.
-                await self.llm.stopIfIdle(olderThan: self.config.llmIdleUnloadS)
-                await self.asr.stopIfIdle(olderThan: self.config.asrIdleUnloadS)
+                if hasLocalLLMTimer {
+                    await self.llm.stopIfIdle(olderThan: self.config.llmIdleUnloadS)
+                }
+                if hasASRTimer {
+                    await self.asr.stopIfIdle(olderThan: self.config.asrIdleUnloadS)
+                }
             }
         }
     }
@@ -229,6 +242,26 @@ final class NativeEngine: @unchecked Sendable {
             // cancel/error immediately stops any pending cold launch (even while ASR handshake is blocked).
             let shouldPrewarmLLM = ColdLLMGate.modeNeedsLLM(mode)
                 || (fallbackMode.map(ColdLLMGate.modeNeedsLLM) ?? false)
+            var holdsLLMSession = false
+            func releaseUnownedLLMSessionIfNeeded() async {
+                if holdsLLMSession {
+                    holdsLLMSession = false
+                    await llm.endSession()
+                }
+            }
+
+            // Hold an active LLM session lease across prewarm, ClausePipeline, recording, and commit
+            // whenever mode (or fallback) may use LLM — even if the local server is already warm.
+            if shouldPrewarmLLM {
+                await llm.beginSession()
+                holdsLLMSession = true
+                if Task.isCancelled {
+                    prewarmHandle.cancel()
+                    await releaseUnownedLLMSessionIfNeeded()
+                    throw CancellationError()
+                }
+            }
+
             if shouldPrewarmLLM, !(await llm.isRunning) {
                 let llmService = llm
                 let warmTerms = llmTerms
@@ -282,6 +315,7 @@ final class NativeEngine: @unchecked Sendable {
                 if Task.isCancelled || error is CancellationError {
                     prewarmHandle.cancel()
                     await asr.endSession()
+                    await releaseUnownedLLMSessionIfNeeded()
                     throw CancellationError()
                 }
                 // Keep draining the mic even when the preview server fails. On release,
@@ -293,6 +327,7 @@ final class NativeEngine: @unchecked Sendable {
                 prewarmHandle.cancel()
                 ws?.cancel(with: .normalClosure, reason: nil)
                 await asr.endSession()
+                await releaseUnownedLLMSessionIfNeeded()
                 throw CancellationError()
             }
 
@@ -335,6 +370,8 @@ final class NativeEngine: @unchecked Sendable {
                 pipeline = nil
             }
 
+            let transferredLLMSession = holdsLLMSession
+            holdsLLMSession = false
             let session = NativeDictationSession(
                 config: config,
                 store: store,
@@ -354,6 +391,7 @@ final class NativeEngine: @unchecked Sendable {
                 hotwordPrompt: hotwordPrompt,
                 llmTerms: llmTerms,
                 pipeline: pipeline,
+                holdsLLMSession: transferredLLMSession,
                 onPreview: onPreview
             )
             await session.start(pcmStream: pcmStream)
@@ -505,42 +543,49 @@ final class NativeEngine: @unchecked Sendable {
         let llmTerms = Prompts.formatGlossaryEntries(dictRows)
         let snippets = await store.listSnippetsAsync()
 
-        try await llm.ensureStarted(warmTerms: llmTerms) { msg in
-            if !msg.isEmpty { onProgress?(msg) }
-        }
-
-        var cleanedParts: [String] = []
-        for (index, chunk) in chunks.enumerated() {
-            try Task.checkCancellation()
-            onProgress?("Cleaning \(index + 1) / \(chunks.count)…")
-            let res = try await llm.cleanup(
-                rawText: chunk,
-                terms: llmTerms,
-                style: "default",
-                context: "",
-                maxTokens: 1024
-            )
-            let part = Prompts.applySnippets(res.cleanText, snippets: snippets)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !part.isEmpty {
-                cleanedParts.append(part)
+        await llm.beginSession()
+        do {
+            try await llm.ensureStarted(warmTerms: llmTerms) { msg in
+                if !msg.isEmpty { onProgress?(msg) }
             }
-        }
 
-        let finalClean = cleanedParts.joined(separator: "\n\n")
-        let modelLabel = await llm.displayModelName
-        guard let updated = await store.updateLongSessionPostProcessAsync(
-            id: id,
-            cleanText: finalClean,
-            llmModel: modelLabel
-        ) else {
-            throw NSError(
-                domain: "MurmLongSession",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to save cleaned transcript."]
-            )
+            var cleanedParts: [String] = []
+            for (index, chunk) in chunks.enumerated() {
+                try Task.checkCancellation()
+                onProgress?("Cleaning \(index + 1) / \(chunks.count)…")
+                let res = try await llm.cleanup(
+                    rawText: chunk,
+                    terms: llmTerms,
+                    style: "default",
+                    context: "",
+                    maxTokens: 1024
+                )
+                let part = Prompts.applySnippets(res.cleanText, snippets: snippets)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !part.isEmpty {
+                    cleanedParts.append(part)
+                }
+            }
+
+            let finalClean = cleanedParts.joined(separator: "\n\n")
+            let modelLabel = await llm.displayModelName
+            guard let updated = await store.updateLongSessionPostProcessAsync(
+                id: id,
+                cleanText: finalClean,
+                llmModel: modelLabel
+            ) else {
+                throw NSError(
+                    domain: "MurmLongSession",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to save cleaned transcript."]
+                )
+            }
+            await llm.endSession()
+            return updated
+        } catch {
+            await llm.endSession()
+            throw error
         }
-        return updated
     }
 }
 
@@ -573,6 +618,7 @@ actor NativeDictationSession {
     private var isCommitting = false
     private var isClosed = false
     private var sessionEnded = false
+    private var llmSessionEnded: Bool
     private var latestSegments: [Int: String] = [:]
     private var relayTask: Task<Void, Never>?
     private var pcmPumpTask: Task<Void, Never>?
@@ -596,6 +642,7 @@ actor NativeDictationSession {
         hotwordPrompt: String,
         llmTerms: [String],
         pipeline: ClausePipeline?,
+        holdsLLMSession: Bool = false,
         onPreview: @escaping @Sendable (_ text: String, _ pipelinedClauses: Int) -> Void
     ) {
         self.config = config
@@ -617,6 +664,7 @@ actor NativeDictationSession {
         self.hotwordPrompt = hotwordPrompt
         self.llmTerms = llmTerms
         self.pipeline = pipeline
+        self.llmSessionEnded = !holdsLLMSession
         self.onPreview = onPreview
     }
 
@@ -696,6 +744,12 @@ actor NativeDictationSession {
         await asr.endSession()
     }
 
+    private func endLLMSessionOnce() async {
+        guard !llmSessionEnded else { return }
+        llmSessionEnded = true
+        await llm.endSession()
+    }
+
     /// Drains the finished `pcmStream`, transcribes the complete WAV audio, runs Stage-2 cleanup,
     /// and unconditionally tears down WebSocket, pipeline, and ASR active-session tracking on exit.
     func commit(startupTelemetry: DictationStartupTelemetry? = nil) async throws -> DictationResult {
@@ -726,6 +780,7 @@ actor NativeDictationSession {
             ws?.cancel(with: .normalClosure, reason: nil)
             wsClosed = true
             await endASRSessionOnce()
+            await endLLMSessionOnce()
             return DictationResult(historyID: 0, rawText: "", cleanText: "", durationS: durationS, releaseE2EMS: 0)
         }
 
@@ -758,6 +813,7 @@ actor NativeDictationSession {
         }
         if effectiveMode == "raw" {
             prewarmHandle?.cancel()
+            await endLLMSessionOnce()
         }
 
         let shortFullDecode = wsSkipped
@@ -910,6 +966,7 @@ actor NativeDictationSession {
             CrashDiagnostics.breadcrumb("sess.commit.persist")
             let histID = persist(cleanText, preSnippetText: preSnippetText)
             await endASRSessionOnce()
+            await endLLMSessionOnce()
 
             return DictationResult(
                 historyID: histID,
@@ -931,6 +988,7 @@ actor NativeDictationSession {
                 await pipeline?.cancel()
             }
             await endASRSessionOnce()
+            await endLLMSessionOnce()
             throw error
         }
     }
@@ -946,5 +1004,6 @@ actor NativeDictationSession {
         await pipeline?.cancel()
         ws?.cancel(with: .normalClosure, reason: nil)
         await endASRSessionOnce()
+        await endLLMSessionOnce()
     }
 }

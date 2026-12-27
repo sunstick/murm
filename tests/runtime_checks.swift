@@ -2044,7 +2044,1165 @@ enum RuntimeChecks {
             try runCaptureRaceChecks()
         }
 
-        print("Pipeline, glossary guard, snippets, metrics, long recording, and startup checks passed")
+        try await runWorkerLifecycleAndLeaseChecks()
+
+        print("Pipeline, glossary guard, snippets, metrics, long recording, startup, and worker lifecycle checks passed")
+    }
+}
+
+private func expect(_ condition: Bool, _ message: String = "", file: StaticString = #fileID, line: UInt = #line) {
+    precondition(condition, message, file: file, line: line)
+}
+
+private func saveEnvVar(_ name: String) -> String? {
+    guard let raw = getenv(name) else { return nil }
+    return String(cString: raw)
+}
+
+private func restoreEnvVar(_ name: String, _ value: String?) {
+    if let value {
+        setenv(name, value, 1)
+    } else {
+        unsetenv(name)
+    }
+}
+
+private func writeExecutableScript(_ script: String, to url: URL) throws {
+    try script.write(to: url, atomically: true, encoding: .utf8)
+    let attrs: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: 0o755)]
+    try FileManager.default.setAttributes(attrs, ofItemAtPath: url.path)
+}
+
+private func waitUntilFileExists(_ url: URL, timeoutSeconds: Double = 5.0) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while Date() < deadline {
+        if FileManager.default.fileExists(atPath: url.path) {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    return FileManager.default.fileExists(atPath: url.path)
+}
+
+private func waitUntil(
+    timeoutSeconds: Double = 5.0,
+    message: String,
+    _ condition: @Sendable () async -> Bool
+) async {
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while Date() < deadline {
+        if await condition() {
+            return
+        }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    let ok = await condition()
+    precondition(ok, "Timed out after \(timeoutSeconds)s: \(message)")
+}
+
+private func waitUntilProcessDead(_ pid: Int32, timeoutSeconds: Double = 5.0) async -> Bool {
+    guard pid > 0 else { return true }
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while Date() < deadline {
+        if kill(pid, 0) != 0 {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+    }
+    return kill(pid, 0) != 0
+}
+
+private func readRecordedPIDs(from url: URL) -> [Int32] {
+    guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+    return text.split(whereSeparator: \.isNewline).compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
+}
+
+private func readJSONLines(from url: URL) -> [[String: Any]] {
+    guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+    return text.split(whereSeparator: \.isNewline).compactMap { line in
+        guard let data = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return obj
+    }
+}
+
+private func makeIsolatedConfig(
+    asrModelDir: URL,
+    ggufFile: URL,
+    asrIdleUnloadS: Double = 0,
+    llmIdleUnloadS: Double = 0,
+    remoteBaseURL: String = "",
+    remoteModel: String = ""
+) -> MurmConfig {
+    var cfg = MurmConfig()
+    cfg.asrModelRepo = asrModelDir.path
+    cfg.llmGGUFRepo = "local/fake"
+    cfg.llmGGUFFile = ggufFile.path
+    cfg.asrIdleUnloadS = asrIdleUnloadS
+    cfg.llmIdleUnloadS = llmIdleUnloadS
+    cfg.llmAPIBaseURL = remoteBaseURL
+    cfg.llmAPIModel = remoteModel
+    return cfg
+}
+
+private func runWorkerLifecycleAndLeaseChecks() async throws {
+    let fm = FileManager.default
+    let isolatedHome = fm.temporaryDirectory
+        .appendingPathComponent("murm-worker-check-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: isolatedHome, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: isolatedHome) }
+
+    let origMurmHome = saveEnvVar("MURM_HOME")
+    let origASRBin = saveEnvVar("MURM_ASR_BINARY")
+    let origLlamaBin = saveEnvVar("MURM_LLAMA_BINARY")
+    let origASRPIDLog = saveEnvVar("FAKE_ASR_PID_LOG")
+    let origASRReadyGate = saveEnvVar("FAKE_ASR_READY_GATE")
+    let origASRSpawnedMarker = saveEnvVar("FAKE_ASR_SPAWNED_MARKER")
+    let origASRShutdownDelay = saveEnvVar("FAKE_ASR_SHUTDOWN_DELAY_S")
+    let origASRTermDelay = saveEnvVar("FAKE_ASR_TERM_DELAY_S")
+    let origLLMPIDLog = saveEnvVar("FAKE_LLM_PID_LOG")
+    let origLLMSpawnedMarker = saveEnvVar("FAKE_LLM_SPAWNED_MARKER")
+    let origLLMHealthGate = saveEnvVar("FAKE_LLM_HEALTH_GATE")
+    let origLLMCapture = saveEnvVar("FAKE_LLM_CAPTURE_FILE")
+    let origLLMCompletionGate = saveEnvVar("FAKE_LLM_COMPLETION_GATE")
+    let origLLMCompletionEntered = saveEnvVar("FAKE_LLM_COMPLETION_ENTERED")
+    let origLLMFailOnCall = saveEnvVar("FAKE_LLM_FAIL_ON_CALL")
+    let origLLMCallCounter = saveEnvVar("FAKE_LLM_CALL_COUNTER")
+    let origLLMTermDelay = saveEnvVar("FAKE_LLM_TERM_DELAY_S")
+    defer {
+        restoreEnvVar("MURM_HOME", origMurmHome)
+        restoreEnvVar("MURM_ASR_BINARY", origASRBin)
+        restoreEnvVar("MURM_LLAMA_BINARY", origLlamaBin)
+        restoreEnvVar("FAKE_ASR_PID_LOG", origASRPIDLog)
+        restoreEnvVar("FAKE_ASR_READY_GATE", origASRReadyGate)
+        restoreEnvVar("FAKE_ASR_SPAWNED_MARKER", origASRSpawnedMarker)
+        restoreEnvVar("FAKE_ASR_SHUTDOWN_DELAY_S", origASRShutdownDelay)
+        restoreEnvVar("FAKE_ASR_TERM_DELAY_S", origASRTermDelay)
+        restoreEnvVar("FAKE_LLM_PID_LOG", origLLMPIDLog)
+        restoreEnvVar("FAKE_LLM_SPAWNED_MARKER", origLLMSpawnedMarker)
+        restoreEnvVar("FAKE_LLM_HEALTH_GATE", origLLMHealthGate)
+        restoreEnvVar("FAKE_LLM_CAPTURE_FILE", origLLMCapture)
+        restoreEnvVar("FAKE_LLM_COMPLETION_GATE", origLLMCompletionGate)
+        restoreEnvVar("FAKE_LLM_COMPLETION_ENTERED", origLLMCompletionEntered)
+        restoreEnvVar("FAKE_LLM_FAIL_ON_CALL", origLLMFailOnCall)
+        restoreEnvVar("FAKE_LLM_CALL_COUNTER", origLLMCallCounter)
+        restoreEnvVar("FAKE_LLM_TERM_DELAY_S", origLLMTermDelay)
+    }
+
+    setenv("MURM_HOME", isolatedHome.path, 1)
+    precondition(MurmConfig.murmHome.path == isolatedHome.path, "MURM_HOME isolation failed")
+    precondition(MurmConfig.dbURL.path.hasPrefix(isolatedHome.path), "DB isolation failed")
+
+    // Temporary local ASR model directory & GGUF file (zero network access).
+    let fakeASRModelDir = isolatedHome.appendingPathComponent("models/fake-asr", isDirectory: true)
+    let fakeGGUFDir = isolatedHome.appendingPathComponent("models/gguf", isDirectory: true)
+    try fm.createDirectory(at: fakeASRModelDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: fakeGGUFDir, withIntermediateDirectories: true)
+    let fakeGGUF1 = fakeGGUFDir.appendingPathComponent("fake-1.gguf")
+    let fakeGGUF2 = fakeGGUFDir.appendingPathComponent("fake-2.gguf")
+    try Data("fake-gguf-1".utf8).write(to: fakeGGUF1)
+    try Data("fake-gguf-2".utf8).write(to: fakeGGUF2)
+
+    let fakeASRScript = isolatedHome.appendingPathComponent("fake_asr.py")
+    try writeExecutableScript(#"""
+    #!/usr/bin/env python3
+    import http.server, json, os, signal, sys, threading, time
+
+    stop_event = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            body = json.dumps({"text": "测试语音输入结果"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            return
+
+    def handle_sigterm(signum, frame):
+        stop_event.set()
+        delay = float(os.environ.get("FAKE_ASR_TERM_DELAY_S", "0"))
+        if delay > 0:
+            time.sleep(delay)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
+
+    pid_log = os.environ.get("FAKE_ASR_PID_LOG")
+    if pid_log:
+        with open(pid_log, "a", encoding="utf-8") as f:
+            f.write(f"{os.getpid()}\n")
+
+    spawned_marker = os.environ.get("FAKE_ASR_SPAWNED_MARKER")
+    if spawned_marker:
+        with open(spawned_marker, "w", encoding="utf-8") as f:
+            f.write(f"{os.getpid()}\n")
+
+    ready_gate = os.environ.get("FAKE_ASR_READY_GATE")
+    if ready_gate:
+        while not os.path.exists(ready_gate) and not stop_event.is_set():
+            time.sleep(0.02)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    ready = {
+        "event": "ready",
+        "host": "127.0.0.1",
+        "port": port,
+        "server_pid": os.getpid(),
+        "model_name": "fake-asr",
+        "startup_s": 0.01,
+    }
+    sys.stdout.write(json.dumps(ready) + "\n")
+    sys.stdout.flush()
+
+    shutdown_delay = float(os.environ.get("FAKE_ASR_SHUTDOWN_DELAY_S", "0"))
+    for line in sys.stdin:
+        if "shutdown" in line:
+            if shutdown_delay > 0:
+                time.sleep(shutdown_delay)
+            break
+
+    server.shutdown()
+    """#, to: fakeASRScript)
+
+    let fakeLLMScript = isolatedHome.appendingPathComponent("fake_llm.py")
+    try writeExecutableScript(#"""
+    #!/usr/bin/env python3
+    import http.server, json, os, signal, sys, threading, time
+
+    port = 0
+    args = sys.argv[1:]
+    for i, a in enumerate(args):
+        if a == "--port" and i + 1 < len(args):
+            port = int(args[i + 1])
+
+    def handle_sigterm(signum, frame):
+        delay = float(os.environ.get("FAKE_LLM_TERM_DELAY_S", "0"))
+        if delay > 0:
+            time.sleep(delay)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
+
+    pid_log = os.environ.get("FAKE_LLM_PID_LOG")
+    if pid_log:
+        with open(pid_log, "a", encoding="utf-8") as f:
+            f.write(f"{os.getpid()}\n")
+
+    spawned_marker = os.environ.get("FAKE_LLM_SPAWNED_MARKER")
+    if spawned_marker:
+        with open(spawned_marker, "w", encoding="utf-8") as f:
+            f.write(f"{os.getpid()}\n")
+
+    call_lock = threading.Lock()
+    call_count = 0
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/health"):
+                health_gate = os.environ.get("FAKE_LLM_HEALTH_GATE")
+                if health_gate and not os.path.exists(health_gate):
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            global call_count
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            capture = os.environ.get("FAKE_LLM_CAPTURE_FILE")
+            if capture:
+                with call_lock:
+                    with open(capture, "a", encoding="utf-8") as f:
+                        f.write(raw.decode("utf-8") + "\n")
+
+            with call_lock:
+                call_count += 1
+                idx = call_count
+                counter_file = os.environ.get("FAKE_LLM_CALL_COUNTER")
+                if counter_file:
+                    with open(counter_file, "w", encoding="utf-8") as f:
+                        f.write(str(idx))
+
+            fail_on = os.environ.get("FAKE_LLM_FAIL_ON_CALL")
+            if fail_on and str(idx) == fail_on:
+                body = b'{"error":"simulated failure"}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            comp_gate = os.environ.get("FAKE_LLM_COMPLETION_GATE")
+            if comp_gate:
+                entered = os.environ.get("FAKE_LLM_COMPLETION_ENTERED")
+                if entered:
+                    with open(entered, "w", encoding="utf-8") as f:
+                        f.write(f"{idx}\n")
+                while not os.path.exists(comp_gate):
+                    time.sleep(0.02)
+
+            resp = {
+                "choices": [{"message": {"content": "清理后的文本。"}}],
+                "timings": {"prompt_ms": 5.0, "predicted_per_second": 50.0, "cache_n": 128},
+            }
+            body = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    port_file = os.environ.get("FAKE_LLM_READY_PORT_FILE")
+    if port_file:
+        with open(port_file, "w", encoding="utf-8") as f:
+            f.write(str(server.server_address[1]))
+    server.serve_forever()
+    """#, to: fakeLLMScript)
+
+    setenv("MURM_ASR_BINARY", fakeASRScript.path, 1)
+    setenv("MURM_LLAMA_BINARY", fakeLLMScript.path, 1)
+
+    // Clear per-scenario env vars helper
+    let clearScenarioEnv = {
+        unsetenv("FAKE_ASR_PID_LOG")
+        unsetenv("FAKE_ASR_READY_GATE")
+        unsetenv("FAKE_ASR_SPAWNED_MARKER")
+        unsetenv("FAKE_ASR_SHUTDOWN_DELAY_S")
+        unsetenv("FAKE_ASR_TERM_DELAY_S")
+        unsetenv("FAKE_LLM_PID_LOG")
+        unsetenv("FAKE_LLM_SPAWNED_MARKER")
+        unsetenv("FAKE_LLM_HEALTH_GATE")
+        unsetenv("FAKE_LLM_CAPTURE_FILE")
+        unsetenv("FAKE_LLM_COMPLETION_GATE")
+        unsetenv("FAKE_LLM_COMPLETION_ENTERED")
+        unsetenv("FAKE_LLM_FAIL_ON_CALL")
+        unsetenv("FAKE_LLM_CALL_COUNTER")
+        unsetenv("FAKE_LLM_READY_PORT_FILE")
+        unsetenv("FAKE_LLM_TERM_DELAY_S")
+    }
+
+    // 1. id_slot verification (local sends id_slot=0 and NOT slot_id; remote sends neither)
+    do {
+        clearScenarioEnv()
+        let localCapture = isolatedHome.appendingPathComponent("local_llm_capture.jsonl")
+        setenv("FAKE_LLM_CAPTURE_FILE", localCapture.path, 1)
+        let localCfg = makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1)
+        let localLLM = NativeLLMService(config: localCfg, modelStore: HFModelStore())
+        let localRes = try await localLLM.cleanup(rawText: "你好世界", terms: ["Murm"])
+        precondition(!localRes.cleanText.isEmpty)
+        let localBodies = readJSONLines(from: localCapture)
+        precondition(localBodies.count == 1)
+        precondition(localBodies[0]["id_slot"] as? Int == 0, "Expected id_slot=0 for local llama-server")
+        precondition(localBodies[0]["slot_id"] == nil, "Local llama-server payload must not send slot_id")
+        precondition(localBodies[0]["cache_prompt"] as? Bool == true)
+        await localLLM.stop()
+
+        // Remote OpenAI-compatible stub server
+        clearScenarioEnv()
+        let remoteCapture = isolatedHome.appendingPathComponent("remote_llm_capture.jsonl")
+        let remotePortFile = isolatedHome.appendingPathComponent("remote_port.txt")
+        let remoteProc = Process()
+        remoteProc.executableURL = fakeLLMScript
+        remoteProc.arguments = ["--port", "0"]
+        var remoteEnv = ProcessInfo.processInfo.environment
+        remoteEnv["FAKE_LLM_CAPTURE_FILE"] = remoteCapture.path
+        remoteEnv["FAKE_LLM_READY_PORT_FILE"] = remotePortFile.path
+        remoteProc.environment = remoteEnv
+        try remoteProc.run()
+        defer {
+            if remoteProc.isRunning { remoteProc.terminate() }
+            remoteProc.waitUntilExit()
+        }
+        expect(await waitUntilFileExists(remotePortFile))
+        let remotePort = try String(contentsOf: remotePortFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let remoteCfg = makeIsolatedConfig(
+            asrModelDir: fakeASRModelDir,
+            ggufFile: fakeGGUF1,
+            remoteBaseURL: "http://127.0.0.1:\(remotePort)/v1",
+            remoteModel: "stub-remote"
+        )
+        let remoteLLM = NativeLLMService(config: remoteCfg, modelStore: HFModelStore())
+        let remoteRes = try await remoteLLM.cleanup(rawText: "你好世界", terms: ["Murm"])
+        precondition(!remoteRes.cleanText.isEmpty)
+        let remoteBodies = readJSONLines(from: remoteCapture)
+        precondition(remoteBodies.count == 1)
+        precondition(remoteBodies[0]["id_slot"] == nil, "Remote API must not receive id_slot")
+        precondition(remoteBodies[0]["slot_id"] == nil, "Remote API must not receive slot_id")
+        precondition(remoteBodies[0]["cache_prompt"] == nil, "Remote API must not receive cache_prompt")
+        precondition(remoteBodies[0]["model"] as? String == "stub-remote")
+        await remoteLLM.stop()
+        print("Worker checks: 1/4 id_slot verified")
+    }
+
+    // 2. Watchdog behavior & stopIfIdle(olderThan:)
+    do {
+        clearScenarioEnv()
+        let engDisabled = NativeEngine(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1, asrIdleUnloadS: 0, llmIdleUnloadS: 0))
+        precondition(!engDisabled.hasWatchdogTask, "Watchdog must be skipped when both timers are 0")
+        await engDisabled.shutdown()
+
+        let engRemoteOnly = NativeEngine(config: makeIsolatedConfig(
+            asrModelDir: fakeASRModelDir,
+            ggufFile: fakeGGUF1,
+            asrIdleUnloadS: 0,
+            llmIdleUnloadS: 30,
+            remoteBaseURL: "http://127.0.0.1:9/v1",
+            remoteModel: "stub"
+        ))
+        precondition(!engRemoteOnly.hasWatchdogTask, "Watchdog must be skipped when only remote LLM timer is positive")
+        await engRemoteOnly.shutdown()
+
+        let engASRWatchdog = NativeEngine(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1, asrIdleUnloadS: 30, llmIdleUnloadS: 0))
+        precondition(engASRWatchdog.hasWatchdogTask, "Watchdog must start when ASR timer is positive")
+        await engASRWatchdog.shutdown()
+
+        let engLLMWatchdog = NativeEngine(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1, asrIdleUnloadS: 0, llmIdleUnloadS: 30))
+        precondition(engLLMWatchdog.hasWatchdogTask, "Watchdog must start when local LLM timer is positive")
+        let asr = engLLMWatchdog.debugASR
+        let llm = engLLMWatchdog.debugLLM
+        _ = try await asr.ensureStarted()
+        try await llm.ensureStarted()
+        await asr.debugSetLastUsedAt(Date(timeIntervalSinceNow: -3600))
+        await llm.debugSetLastUsedAt(Date(timeIntervalSinceNow: -3600))
+        await asr.stopIfIdle(olderThan: 0)
+        await llm.stopIfIdle(olderThan: 0)
+        let asrStillUp = await asr.isRunning
+        let llmStillUp = await llm.isRunning
+        expect(asrStillUp && llmStillUp, "stopIfIdle(0) must be a no-op")
+        await asr.stopIfIdle(olderThan: 1.0)
+        await llm.stopIfIdle(olderThan: 1.0)
+        let asrStopped = !(await asr.isRunning)
+        let llmStopped = !(await llm.isRunning)
+        expect(asrStopped && llmStopped, "stopIfIdle(positive) must stop idle workers")
+        await engLLMWatchdog.shutdown()
+        print("Worker checks: 2/4 watchdog and stopIfIdle verified")
+    }
+
+    // 3. Stop/start serialization, single-owner teardown & cancellation races
+    do {
+        // 3a. ASR: duplicate stop() coalescing + rapid stop()->ensureStarted() replacement
+        clearScenarioEnv()
+        let asrPIDLog = isolatedHome.appendingPathComponent("asr_pids.log")
+        setenv("FAKE_ASR_PID_LOG", asrPIDLog.path, 1)
+        setenv("FAKE_ASR_SHUTDOWN_DELAY_S", "0.25", 1)
+        let asr = NativeASRSupervisor(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1), modelStore: HFModelStore())
+        let ep1 = try await asr.ensureStarted()
+        precondition(kill(ep1.pid, 0) == 0)
+        async let stop1: Void = asr.stop()
+        async let stop2: Void = asr.stop()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        expect(!(await asr.isRunning), "ASR must report not running while stopping")
+        let stoppingState = await asr.status().state
+        expect(stoppingState == "cold", "ASR status must report cold while stopping")
+        let restartTask = Task { try await asr.ensureStarted() }
+        await stop1
+        await stop2
+        let ep2 = try await restartTask.value
+        precondition(ep2.pid != ep1.pid, "Restarted ASR must have a fresh PID")
+        expect(await waitUntilProcessDead(ep1.pid), "Old ASR process must exit")
+        precondition(kill(ep2.pid, 0) == 0, "Replacement ASR process must be live")
+        await asr.stop()
+        expect(await waitUntilProcessDead(ep2.pid))
+
+        // 3b. ASR: stop() racing with in-flight launch & joined waiter -> both throw CancellationError
+        clearScenarioEnv()
+        let asrGate = isolatedHome.appendingPathComponent("asr_ready.gate")
+        let asrSpawned = isolatedHome.appendingPathComponent("asr_spawned.marker")
+        let asrRaceLog = isolatedHome.appendingPathComponent("asr_race_pids.log")
+        setenv("FAKE_ASR_READY_GATE", asrGate.path, 1)
+        setenv("FAKE_ASR_SPAWNED_MARKER", asrSpawned.path, 1)
+        setenv("FAKE_ASR_PID_LOG", asrRaceLog.path, 1)
+        let raceASR = NativeASRSupervisor(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1), modelStore: HFModelStore())
+        let w1 = Task { try await raceASR.ensureStarted() }
+        expect(await waitUntilFileExists(asrSpawned))
+        let w2 = Task { try await raceASR.ensureStarted() }
+        await waitUntil(message: "ASR startWaiterCount == 2") {
+            await raceASR.startWaiterCount >= 2
+        }
+        await raceASR.stop()
+        var w1Cancelled = false
+        var w2Cancelled = false
+        do { _ = try await w1.value } catch is CancellationError { w1Cancelled = true }
+        do { _ = try await w2.value } catch is CancellationError { w2Cancelled = true }
+        precondition(w1Cancelled && w2Cancelled, "Waiters superseded by stop() must throw CancellationError")
+        expect(!(await raceASR.isRunning))
+        for pid in readRecordedPIDs(from: asrRaceLog) {
+            expect(await waitUntilProcessDead(pid), "ASR race child PID \(pid) leaked")
+        }
+
+        // 3c. ASR: cancelling sole waiter atomically retires launch into stopTask; immediate retry (NO stop()) succeeds
+        clearScenarioEnv()
+        try? fm.removeItem(at: asrGate)
+        try? fm.removeItem(at: asrSpawned)
+        try? fm.removeItem(at: asrRaceLog)
+        setenv("FAKE_ASR_READY_GATE", asrGate.path, 1)
+        setenv("FAKE_ASR_SPAWNED_MARKER", asrSpawned.path, 1)
+        setenv("FAKE_ASR_PID_LOG", asrRaceLog.path, 1)
+        setenv("FAKE_ASR_TERM_DELAY_S", "0.35", 1)
+        let cancelledStart = Task { try await raceASR.ensureStarted() }
+        expect(await waitUntilFileExists(asrSpawned))
+        let oldASRPIDs = readRecordedPIDs(from: asrRaceLog)
+        precondition(oldASRPIDs.count == 1)
+        cancelledStart.cancel()
+        var cancelCaught = false
+        do { _ = try await cancelledStart.value } catch is CancellationError { cancelCaught = true }
+        precondition(cancelCaught)
+        // Release gate so the fresh retry can become ready without calling stop() in between.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try Data("go".utf8).write(to: asrGate)
+        let retryEP = try await raceASR.ensureStarted()
+        precondition(!oldASRPIDs.contains(retryEP.pid), "Retry after sole-waiter cancel must spawn fresh ASR PID")
+        expect(kill(retryEP.pid, 0) == 0, "Retry ASR process must be live")
+        for pid in oldASRPIDs {
+            expect(await waitUntilProcessDead(pid), "Cancelled ASR child PID \(pid) leaked")
+        }
+        await raceASR.stop()
+        expect(await waitUntilProcessDead(retryEP.pid))
+
+        // 3d. LLM: stop() coalescing + rapid stop()->ensureStarted() replacement (wrapper + child exit)
+        clearScenarioEnv()
+        let llmPIDLog = isolatedHome.appendingPathComponent("llm_pids.log")
+        setenv("FAKE_LLM_PID_LOG", llmPIDLog.path, 1)
+        let llm = NativeLLMService(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1), modelStore: HFModelStore())
+        try await llm.ensureStarted()
+        let pids1 = await llm.currentPIDs
+        precondition(pids1.supervisor > 0 && pids1.child > 0)
+        precondition(kill(pids1.child, 0) == 0)
+        async let lStop1: Void = llm.stop()
+        async let lStop2: Void = llm.stop()
+        await waitUntil(message: "LLM transitions to not running during stop()") {
+            !(await llm.isRunning)
+        }
+        let lRestart = Task { try await llm.ensureStarted() }
+        await lStop1
+        await lStop2
+        try await lRestart.value
+        let pids2 = await llm.currentPIDs
+        precondition(pids2.child > 0 && pids2.child != pids1.child)
+        expect(await waitUntilProcessDead(pids1.supervisor))
+        expect(await waitUntilProcessDead(pids1.child))
+        await llm.stop()
+        expect(await waitUntilProcessDead(pids2.supervisor))
+        expect(await waitUntilProcessDead(pids2.child))
+
+        // 3e. LLM: stop() racing with launch during readChildPID / /health gate with joined waiter
+        clearScenarioEnv()
+        let llmHealthGate = isolatedHome.appendingPathComponent("llm_health.gate")
+        let llmSpawned = isolatedHome.appendingPathComponent("llm_spawned.marker")
+        let llmRaceLog = isolatedHome.appendingPathComponent("llm_race_pids.log")
+        setenv("FAKE_LLM_HEALTH_GATE", llmHealthGate.path, 1)
+        setenv("FAKE_LLM_SPAWNED_MARKER", llmSpawned.path, 1)
+        setenv("FAKE_LLM_PID_LOG", llmRaceLog.path, 1)
+        let raceLLM = NativeLLMService(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1), modelStore: HFModelStore())
+        let lw1 = Task { try await raceLLM.ensureStarted() }
+        expect(await waitUntilFileExists(llmSpawned))
+        let lw2 = Task { try await raceLLM.ensureStarted() }
+        await waitUntil(message: "LLM startWaiterCount == 2") {
+            await raceLLM.startWaiterCount >= 2
+        }
+        await raceLLM.stop()
+        var lw1Cancelled = false
+        var lw2Cancelled = false
+        do { try await lw1.value } catch is CancellationError { lw1Cancelled = true }
+        do { try await lw2.value } catch is CancellationError { lw2Cancelled = true }
+        precondition(lw1Cancelled && lw2Cancelled, "LLM waiters superseded by stop() must throw CancellationError")
+        expect(!(await raceLLM.isRunning))
+        for pid in readRecordedPIDs(from: llmRaceLog) {
+            expect(await waitUntilProcessDead(pid), "LLM race child PID \(pid) leaked")
+        }
+
+        // 3e-2. LLM: cancelling sole waiter retires launch into stopTask; immediate direct + post-gate retry (NO stop()) succeeds
+        for useColdGate in [false, true] {
+            clearScenarioEnv()
+            try? fm.removeItem(at: llmHealthGate)
+            try? fm.removeItem(at: llmSpawned)
+            try? fm.removeItem(at: llmRaceLog)
+            setenv("FAKE_LLM_HEALTH_GATE", llmHealthGate.path, 1)
+            setenv("FAKE_LLM_SPAWNED_MARKER", llmSpawned.path, 1)
+            setenv("FAKE_LLM_PID_LOG", llmRaceLog.path, 1)
+            setenv("FAKE_LLM_TERM_DELAY_S", "0.35", 1)
+            let retryLLM = NativeLLMService(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1), modelStore: HFModelStore())
+            let cancelledLLM = Task { try await retryLLM.ensureStarted() }
+            expect(await waitUntilFileExists(llmSpawned))
+            let oldLLMPIDs = readRecordedPIDs(from: llmRaceLog)
+            precondition(oldLLMPIDs.count == 1)
+            cancelledLLM.cancel()
+            var llmCancelCaught = false
+            do { try await cancelledLLM.value } catch is CancellationError { llmCancelCaught = true }
+            precondition(llmCancelCaught)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            try Data("go".utf8).write(to: llmHealthGate)
+            if useColdGate {
+                let now = CFAbsoluteTimeGetCurrent()
+                let gate = ColdLLMGate(pressAt: now, origin: .commandHotkey)
+                gate.markReleased(at: now + 0.2)
+                try await retryLLM.ensureStarted(coldStartGate: gate)
+            } else {
+                try await retryLLM.ensureStarted()
+            }
+            let newPIDs = await retryLLM.currentPIDs
+            precondition(newPIDs.child > 0 && !oldLLMPIDs.contains(newPIDs.child), "Retry after sole-waiter LLM cancel must spawn fresh child")
+            expect(kill(newPIDs.child, 0) == 0, "Retry LLM child must be live")
+            for pid in oldLLMPIDs {
+                expect(await waitUntilProcessDead(pid), "Cancelled LLM child PID \(pid) leaked (useColdGate=\(useColdGate))")
+            }
+            await retryLLM.stop()
+            expect(await waitUntilProcessDead(newPIDs.supervisor))
+            expect(await waitUntilProcessDead(newPIDs.child))
+        }
+
+        // 3e-3. P1 #1: exact NativeLLMService.supervisorScript barrier between child fork and PID write
+        do {
+            let marker = "printf '%s\\n' \"$child\" || true"
+            precondition(NativeLLMService.supervisorScript.contains(marker), "supervisorScript printf marker missing")
+            let barrier = isolatedHome.appendingPathComponent("sup_pid.barrier")
+            let childPIDFile = isolatedHome.appendingPathComponent("sup_child.pid")
+            let dummyChild = isolatedHome.appendingPathComponent("sup_dummy.sh")
+            try writeExecutableScript(
+                "#!/bin/sh\necho $$ > '\(childPIDFile.path)'\nexec sleep 30\n",
+                to: dummyChild
+            )
+            let instrumented = NativeLLMService.supervisorScript.replacingOccurrences(
+                of: marker,
+                with: "while [ ! -f '\(barrier.path)' ]; do sleep 0.01; done\n\(marker)"
+            )
+
+            // Case A: stdout closes before printf -> wrapper ignores SIGPIPE and stdin EOF watchdog kills child
+            let inA = Pipe()
+            let outA = Pipe()
+            let procA = Process()
+            procA.executableURL = URL(fileURLWithPath: "/bin/sh")
+            procA.arguments = ["-c", instrumented, "murm-llama-supervisor", dummyChild.path]
+            procA.standardInput = inA
+            procA.standardOutput = outA
+            procA.standardError = Pipe()
+            try procA.run()
+            expect(await waitUntilFileExists(childPIDFile), "Supervisor child PID file must appear")
+            let childPIDA = Int32((try String(contentsOf: childPIDFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            precondition(childPIDA > 0 && kill(childPIDA, 0) == 0)
+            try? outA.fileHandleForReading.close()
+            try Data("go".utf8).write(to: barrier)
+            try await Task.sleep(nanoseconds: 150_000_000)
+            precondition(procA.isRunning, "Wrapper must survive closed stdout (SIGPIPE ignored), got status \(procA.terminationStatus)")
+            try? inA.fileHandleForWriting.close()
+            expect(await waitUntilProcessDead(procA.processIdentifier), "Wrapper must exit after stdin EOF")
+            expect(await waitUntilProcessDead(childPIDA), "Child must not be orphaned after early stdout close + stdin EOF")
+            precondition(procA.terminationStatus != 141 && procA.terminationReason != .uncaughtSignal, "Wrapper must not die from SIGPIPE")
+
+            // Case B: stdout closes AND SIGTERM arrives mid-handshake -> trap kills child
+            try? fm.removeItem(at: barrier)
+            try? fm.removeItem(at: childPIDFile)
+            let inB = Pipe()
+            let outB = Pipe()
+            let procB = Process()
+            procB.executableURL = URL(fileURLWithPath: "/bin/sh")
+            procB.arguments = ["-c", instrumented, "murm-llama-supervisor", dummyChild.path]
+            procB.standardInput = inB
+            procB.standardOutput = outB
+            procB.standardError = Pipe()
+            try procB.run()
+            expect(await waitUntilFileExists(childPIDFile), "Supervisor child PID file B must appear")
+            let childPIDB = Int32((try String(contentsOf: childPIDFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            precondition(childPIDB > 0 && kill(childPIDB, 0) == 0)
+            try? outB.fileHandleForReading.close()
+            procB.terminate()
+            try Data("go".utf8).write(to: barrier)
+            expect(await waitUntilProcessDead(procB.processIdentifier), "Wrapper B must exit after SIGTERM")
+            expect(await waitUntilProcessDead(childPIDB), "Child B must not be orphaned on mid-handshake SIGTERM")
+            try? inB.fileHandleForWriting.close()
+
+            // Case C: signal the wrapper after fork but before it records $!. The dummy
+            // logs its own PID first so this assertion does not depend on wrapper stdout.
+            try fm.removeItem(at: childPIDFile)
+            let assignment = "child=$!"
+            precondition(NativeLLMService.supervisorScript.contains(assignment))
+            let beforeAssignment = NativeLLMService.supervisorScript.replacingOccurrences(
+                of: assignment,
+                with: """
+                tries=0
+                while [ ! -s '\(childPIDFile.path)' ] && [ "$tries" -lt 200 ]; do
+                    sleep 0.01
+                    tries=$((tries + 1))
+                done
+                kill -TERM $$
+                \(assignment)
+                """
+            )
+            let inC = Pipe()
+            let procC = Process()
+            procC.executableURL = URL(fileURLWithPath: "/bin/sh")
+            procC.arguments = ["-c", beforeAssignment, "murm-llama-supervisor", dummyChild.path]
+            procC.standardInput = inC
+            procC.standardOutput = FileHandle.nullDevice
+            try procC.run()
+            expect(await waitUntilProcessDead(procC.processIdentifier), "Wrapper C must exit after pre-assignment TERM")
+            procC.waitUntilExit()
+            precondition(procC.terminationReason == .exit && procC.terminationStatus == 143)
+            let childPIDC = try String(contentsOf: childPIDFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let pid = Int32(childPIDC), pid > 0 else { preconditionFailure("Missing dummy PID") }
+            expect(await waitUntilProcessDead(pid), "Child C must not be orphaned by TERM before child=$!")
+            try? inC.fileHandleForWriting.close()
+        }
+
+        // 3e-4. P1 #4: stop() and stop+replace during warmPrefix must throw CancellationError
+        for replaceDuringWarm in [false, true] {
+            clearScenarioEnv()
+            let warmGate = isolatedHome.appendingPathComponent("warm_prefix.gate")
+            let warmEntered = isolatedHome.appendingPathComponent("warm_prefix.entered")
+            try? fm.removeItem(at: warmGate)
+            try? fm.removeItem(at: warmEntered)
+            setenv("FAKE_LLM_COMPLETION_GATE", warmGate.path, 1)
+            setenv("FAKE_LLM_COMPLETION_ENTERED", warmEntered.path, 1)
+            let warmLLM = NativeLLMService(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1), modelStore: HFModelStore())
+            let warmStart = Task { try await warmLLM.ensureStarted(warmTerms: ["Murm"]) }
+            expect(await waitUntilFileExists(warmEntered), "warmPrefix request must enter server")
+            await waitUntil(message: "warmPrefix inFlightCount == 1") {
+                await warmLLM.inFlightCount == 1
+            }
+            await warmLLM.stop()
+            var replacementPID: Int32 = 0
+            if replaceDuringWarm {
+                try await warmLLM.ensureStarted()
+                replacementPID = await warmLLM.currentPIDs.child
+                precondition(replacementPID > 0 && kill(replacementPID, 0) == 0)
+            }
+            try Data("go".utf8).write(to: warmGate)
+            var warmCancelled = false
+            do { try await warmStart.value } catch is CancellationError { warmCancelled = true }
+            precondition(warmCancelled, "ensureStarted(warmTerms:) must throw CancellationError when stopped/replaced during warmPrefix (replace=\(replaceDuringWarm))")
+            if replaceDuringWarm {
+                expect(await warmLLM.isRunning, "Replacement server must remain running")
+                let currentChild = await warmLLM.currentPIDs.child
+                precondition(currentChild == replacementPID)
+                await warmLLM.stop()
+                expect(await waitUntilProcessDead(replacementPID))
+            } else {
+                expect(!(await warmLLM.isRunning), "Server must remain stopped")
+            }
+        }
+
+        // 3e-5. P1 #4: delayed successful waiter resumption (pre-gate and post-gate) after stop() and stop+replace
+        for replaceBeforeResume in [false, true] {
+            clearScenarioEnv()
+            try? fm.removeItem(at: llmHealthGate)
+            try? fm.removeItem(at: llmSpawned)
+            setenv("FAKE_LLM_HEALTH_GATE", llmHealthGate.path, 1)
+            setenv("FAKE_LLM_SPAWNED_MARKER", llmSpawned.path, 1)
+            let delayLLM = NativeLLMService(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1), modelStore: HFModelStore())
+            let enteredCount = OSAllocatedUnfairLock(initialState: 0)
+            let releaseLock = OSAllocatedUnfairLock<State>(initialState: State())
+            struct State {
+                var released = false
+                var waiters: [CheckedContinuation<Void, Never>] = []
+            }
+            await delayLLM.debugSetOnWaiterResumed {
+                enteredCount.withLock { $0 += 1 }
+                await withCheckedContinuation { cont in
+                    let wait = releaseLock.withLock { s -> Bool in
+                        if s.released { return false }
+                        s.waiters.append(cont)
+                        return true
+                    }
+                    if !wait { cont.resume() }
+                }
+            }
+            let launcher = Task { try await delayLLM.ensureStarted() }
+            expect(await waitUntilFileExists(llmSpawned))
+            let preGateWaiter = Task { try await delayLLM.ensureStarted() }
+            let now = CFAbsoluteTimeGetCurrent()
+            let postGate = ColdLLMGate(pressAt: now, origin: .commandHotkey)
+            postGate.markReleased(at: now + 0.2)
+            let postGateWaiter = Task { try await delayLLM.ensureStarted(coldStartGate: postGate) }
+            await waitUntil(message: "Both pre-gate and post-gate waiters joined") {
+                await delayLLM.startWaiterCount >= 3
+            }
+            // Now let launch succeed so finishStart(.success(())) resumes both waiters into the hook!
+            try Data("go".utf8).write(to: llmHealthGate)
+            try await launcher.value
+            await waitUntil(message: "Both joined waiters paused after successful launch") {
+                enteredCount.withLock { $0 == 2 }
+            }
+            // Stop (and optionally replace) BEFORE waiters finish resuming validation
+            await delayLLM.stop()
+            var replacementPID: Int32 = 0
+            if replaceBeforeResume {
+                try await delayLLM.ensureStarted()
+                replacementPID = await delayLLM.currentPIDs.child
+                precondition(replacementPID > 0)
+            }
+            // Release paused waiters
+            let toResume = releaseLock.withLock { s -> [CheckedContinuation<Void, Never>] in
+                s.released = true
+                let w = s.waiters
+                s.waiters.removeAll()
+                return w
+            }
+            for cont in toResume { cont.resume() }
+            var preCancelled = false
+            var postCancelled = false
+            do { try await preGateWaiter.value } catch is CancellationError { preCancelled = true }
+            do { try await postGateWaiter.value } catch is CancellationError { postCancelled = true }
+            precondition(preCancelled && postCancelled, "Delayed pre-gate and post-gate waiters must throw CancellationError after stop/replace (replace=\(replaceBeforeResume))")
+            await delayLLM.debugSetOnWaiterResumed(nil)
+            await delayLLM.stop()
+            if replacementPID > 0 {
+                expect(await waitUntilProcessDead(replacementPID))
+            }
+        }
+
+        // 3f. NativeEngine.setLocalLLMModel patches config narrowly (preserves unknown keys) and stops running LLM
+        clearScenarioEnv()
+        let cfgURL = MurmConfig.configURL
+        let initialJSON: [String: Any] = [
+            "idle_policy_version": MurmConfig.currentIdlePolicyVersion,
+            "default_mode": "raw",
+            "custom_unknown_key": "keep-me",
+        ]
+        try JSONSerialization.data(withJSONObject: initialJSON, options: [.prettyPrinted, .sortedKeys]).write(to: cfgURL)
+        let engine = NativeEngine(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1))
+        try await engine.debugLLM.ensureStarted()
+        expect(await engine.debugLLM.isRunning)
+        await engine.setLocalLLMModel(repo: "local/other", file: fakeGGUF2.path)
+        expect(!(await engine.debugLLM.isRunning), "Switching local model must stop running local LLM")
+        let patched = try JSONSerialization.jsonObject(with: Data(contentsOf: cfgURL)) as! [String: Any]
+        precondition(patched["llm_gguf_repo"] as? String == "local/other")
+        precondition(patched["llm_gguf_file"] as? String == fakeGGUF2.path)
+        precondition(patched["custom_unknown_key"] as? String == "keep-me")
+        precondition(patched["default_mode"] as? String == "raw")
+        // Corrupt config.json should not crash setLocalLLMModel
+        try Data("{not json".utf8).write(to: cfgURL)
+        await engine.setLocalLLMModel(repo: "local/third", file: fakeGGUF1.path)
+        await engine.shutdown()
+        print("Worker checks: 3/4 stop/start serialization and setLocalLLMModel verified")
+    }
+
+    // 4. Lease accounting (warmPrefix, double lease, dictation paths, cleanupLongSession)
+    do {
+        // 4a. warmPrefix in-flight guard blocks stopIfIdle
+        clearScenarioEnv()
+        let compGate = isolatedHome.appendingPathComponent("comp.gate")
+        let compEntered = isolatedHome.appendingPathComponent("comp.entered")
+        setenv("FAKE_LLM_COMPLETION_GATE", compGate.path, 1)
+        setenv("FAKE_LLM_COMPLETION_ENTERED", compEntered.path, 1)
+        let llm = NativeLLMService(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1), modelStore: HFModelStore())
+        try await llm.ensureStarted()
+        let warmTask = Task { await llm.warmPrefix(terms: ["Murm"]) }
+        expect(await waitUntilFileExists(compEntered))
+        expect(await llm.inFlightCount == 1, "warmPrefix must increment inFlightRequests")
+        await llm.debugSetLastUsedAt(Date(timeIntervalSinceNow: -3600))
+        await llm.stopIfIdle(olderThan: 1.0)
+        expect(await llm.isRunning, "stopIfIdle must not unload during warmPrefix")
+        try Data("go".utf8).write(to: compGate)
+        await warmTask.value
+        expect(await llm.inFlightCount == 0, "warmPrefix must decrement inFlightRequests")
+
+        // 4b. Simultaneous double lease keeps worker protected after first release
+        await llm.beginSession()
+        await llm.beginSession()
+        expect(await llm.activeSessionCount == 2)
+        await llm.debugSetLastUsedAt(Date(timeIntervalSinceNow: -3600))
+        await llm.endSession()
+        expect(await llm.activeSessionCount == 1)
+        await llm.stopIfIdle(olderThan: 1.0)
+        expect(await llm.isRunning, "Remaining second lease must block stopIfIdle")
+        await llm.endSession()
+        expect(await llm.activeSessionCount == 0)
+        await llm.debugSetLastUsedAt(Date(timeIntervalSinceNow: -3600))
+        await llm.stopIfIdle(olderThan: 1.0)
+        expect(!(await llm.isRunning), "Worker must unload once all leases end")
+
+        // 4c. Dictation session LLM leases across Raw / Clean <1600B / Clean commit / Command->Raw / repeated cancel / factory cancel
+        clearScenarioEnv()
+        let dictCapture = isolatedHome.appendingPathComponent("dict_capture.jsonl")
+        setenv("FAKE_LLM_CAPTURE_FILE", dictCapture.path, 1)
+        let engine = NativeEngine(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1))
+        _ = try await engine.debugASR.ensureStarted()
+        try await engine.debugLLM.ensureStarted()
+
+        // Raw: no LLM lease acquired
+        do {
+            let (s, c) = AsyncStream<Data>.makeStream()
+            let sess = try await engine.startDictationSession(
+                mode: "raw", style: "default", useClausePipeline: false, selectedText: "", context: "",
+                pcmStream: s, onPreview: { _, _ in }
+            )
+            expect(await engine.debugLLM.activeSessionCount == 0)
+            c.yield(Data(repeating: 1, count: 3200))
+            c.finish()
+            _ = try await sess.commit()
+            expect(await engine.debugLLM.activeSessionCount == 0)
+            expect(await engine.debugASR.activeSessionCount == 0)
+        }
+
+        // Clean <1600 bytes: lease held during session, released on early return
+        do {
+            let (s, c) = AsyncStream<Data>.makeStream()
+            let sess = try await engine.startDictationSession(
+                mode: "clean", style: "default", useClausePipeline: false, selectedText: "", context: "",
+                pcmStream: s, onPreview: { _, _ in }
+            )
+            expect(await engine.debugLLM.activeSessionCount == 1)
+            c.yield(Data(repeating: 1, count: 800))
+            c.finish()
+            let res = try await sess.commit()
+            precondition(res.historyID == 0)
+            expect(await engine.debugLLM.activeSessionCount == 0)
+            expect(await engine.debugASR.activeSessionCount == 0)
+        }
+
+        // Clean normal commit (warm LLM still leased during session!)
+        do {
+            let (s, c) = AsyncStream<Data>.makeStream()
+            let sess = try await engine.startDictationSession(
+                mode: "clean", style: "default", useClausePipeline: false, selectedText: "", context: "",
+                pcmStream: s, onPreview: { _, _ in }
+            )
+            expect(await engine.debugLLM.activeSessionCount == 1)
+            c.yield(Data(repeating: 2, count: 3200))
+            c.finish()
+            let res = try await sess.commit()
+            precondition(!res.cleanText.isEmpty)
+            expect(await engine.debugLLM.activeSessionCount == 0)
+            expect(await engine.debugASR.activeSessionCount == 0)
+        }
+
+        // Command -> Raw fallback: lease acquired for command, released on fallback
+        do {
+            let countBefore = readJSONLines(from: dictCapture).count
+            let (s, c) = AsyncStream<Data>.makeStream()
+            let sess = try await engine.startDictationSession(
+                mode: "command", style: "default", useClausePipeline: false, selectedText: "", context: "",
+                pcmStream: s, onPreview: { _, _ in }, fallbackMode: "raw"
+            )
+            expect(await engine.debugLLM.activeSessionCount == 1)
+            c.yield(Data(repeating: 3, count: 3200))
+            c.finish()
+            _ = try await sess.commit()
+            expect(await engine.debugLLM.activeSessionCount == 0)
+            expect(await engine.debugASR.activeSessionCount == 0)
+            precondition(readJSONLines(from: dictCapture).count == countBefore, "Command->Raw fallback must not call LLM")
+        }
+
+        // Repeated cancel(): idempotent lease release
+        do {
+            let (s, c) = AsyncStream<Data>.makeStream()
+            let sess = try await engine.startDictationSession(
+                mode: "clean", style: "default", useClausePipeline: false, selectedText: "", context: "",
+                pcmStream: s, onPreview: { _, _ in }
+            )
+            expect(await engine.debugLLM.activeSessionCount == 1)
+            c.finish()
+            await sess.cancel()
+            await sess.cancel()
+            expect(await engine.debugLLM.activeSessionCount == 0)
+            expect(await engine.debugASR.activeSessionCount == 0)
+        }
+
+        // Dictation commit() failure releases both ASR and LLM leases
+        await engine.debugLLM.stop()
+        clearScenarioEnv()
+        setenv("FAKE_LLM_FAIL_ON_CALL", "1", 1)
+        do {
+            try await engine.debugLLM.ensureStarted()
+            let (s, c) = AsyncStream<Data>.makeStream()
+            let sess = try await engine.startDictationSession(
+                mode: "clean", style: "default", useClausePipeline: false, selectedText: "", context: "",
+                pcmStream: s, onPreview: { _, _ in }
+            )
+            expect(await engine.debugASR.activeSessionCount == 1)
+            expect(await engine.debugLLM.activeSessionCount == 1)
+            c.yield(Data(repeating: 4, count: 3200))
+            c.finish()
+            var commitFailed = false
+            do { _ = try await sess.commit() } catch { commitFailed = true }
+            precondition(commitFailed, "Dictation commit must throw on LLM HTTP 500")
+            expect(await engine.debugASR.activeSessionCount == 0, "ASR lease must release on commit failure")
+            expect(await engine.debugLLM.activeSessionCount == 0, "LLM lease must release on commit failure")
+        }
+
+        await engine.shutdown()
+
+        // Factory cancellation while ASR startup is blocked -> 0 leaked leases, spawned ASR dead
+        clearScenarioEnv()
+        let fGate = isolatedHome.appendingPathComponent("factory_asr.gate")
+        let fSpawned = isolatedHome.appendingPathComponent("factory_asr.spawned")
+        let fLog = isolatedHome.appendingPathComponent("factory_asr.pids")
+        setenv("FAKE_ASR_READY_GATE", fGate.path, 1)
+        setenv("FAKE_ASR_SPAWNED_MARKER", fSpawned.path, 1)
+        setenv("FAKE_ASR_PID_LOG", fLog.path, 1)
+        let cancelEngine = NativeEngine(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1))
+        let (fs, fc) = AsyncStream<Data>.makeStream()
+        let factoryTask = Task {
+            try await cancelEngine.startDictationSession(
+                mode: "clean", style: "default", useClausePipeline: false, selectedText: "", context: "",
+                pcmStream: fs, onPreview: { _, _ in }
+            )
+        }
+        expect(await waitUntilFileExists(fSpawned))
+        factoryTask.cancel()
+        fc.finish()
+        var factoryCancelled = false
+        do { _ = try await factoryTask.value } catch is CancellationError { factoryCancelled = true }
+        precondition(factoryCancelled)
+        expect(await cancelEngine.debugASR.activeSessionCount == 0)
+        expect(await cancelEngine.debugLLM.activeSessionCount == 0)
+        await cancelEngine.shutdown()
+        for pid in readRecordedPIDs(from: fLog) {
+            expect(await waitUntilProcessDead(pid))
+        }
+
+        // 4d. cleanupLongSession multi-chunk lease: startup failure, mid-chunk error, mid-chunk hold/cancel, success
+        clearScenarioEnv()
+        let longEngine = NativeEngine(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1))
+        let longID = "2026-12-27_00-00-00_lease"
+        let (_, lAudioURL, lMDURL) = try longEngine.store.prepareLongSessionDirectory(sessionID: longID)
+        try Data().write(to: lAudioURL)
+        let segText1 = String(repeating: "第一段长文本测试内容。", count: 35)
+        let segText2 = String(repeating: "第二段长文本测试内容。", count: 35)
+        let longRec = LongRecordingRecord(
+            id: longID, title: "Lease Test", createdAt: 1_798_000_000, updatedAt: 1_798_000_000,
+            durationS: 60, status: "completed", audioPath: lAudioURL.path, markdownPath: lMDURL.path,
+            segments: [
+                TranscriptSegment(id: 0, startS: 0, endS: 30, text: segText1),
+                TranscriptSegment(id: 1, startS: 30, endS: 60, text: segText2),
+            ],
+            rawText: "\(segText1)\n\(segText2)", cleanText: nil, asrModel: "fake-asr", llmModel: nil
+        )
+        expect(await longEngine.store.upsertLongSessionAsync(longRec))
+
+        // Startup failure (fake binary exits immediately before /health)
+        let failingLLMScript = isolatedHome.appendingPathComponent("failing_llm.sh")
+        try writeExecutableScript("#!/bin/sh\nexit 1\n", to: failingLLMScript)
+        setenv("MURM_LLAMA_BINARY", failingLLMScript.path, 1)
+        let failStartEngine = NativeEngine(config: makeIsolatedConfig(asrModelDir: fakeASRModelDir, ggufFile: fakeGGUF1))
+        var startupFailed = false
+        do { _ = try await failStartEngine.cleanupLongSession(id: longID) } catch { startupFailed = true }
+        precondition(startupFailed)
+        expect(await failStartEngine.debugLLM.activeSessionCount == 0)
+        await failStartEngine.shutdown()
+        setenv("MURM_LLAMA_BINARY", fakeLLMScript.path, 1)
+
+        // Mid-chunk failure (call 1 = warmPrefix, call 2 = chunk 1 ok, call 3 = chunk 2 HTTP 500)
+        clearScenarioEnv()
+        let midCounter = isolatedHome.appendingPathComponent("mid_fail_counter.txt")
+        setenv("FAKE_LLM_FAIL_ON_CALL", "3", 1)
+        setenv("FAKE_LLM_CALL_COUNTER", midCounter.path, 1)
+        var midFailed = false
+        do { _ = try await longEngine.cleanupLongSession(id: longID) } catch { midFailed = true }
+        precondition(midFailed)
+        precondition((try? String(contentsOf: midCounter, encoding: .utf8)) == "3", "Expected chunk 2 failure on call 3")
+        expect(await longEngine.debugLLM.activeSessionCount == 0)
+        await longEngine.debugLLM.stop()
+
+        // Mid-chunk hold & cancel (pre-start LLM without warmTerms so gate pauses chunk 1 itself; stopIfIdle must stay blocked)
+        clearScenarioEnv()
+        let lGate = isolatedHome.appendingPathComponent("long_comp.gate")
+        let lEntered = isolatedHome.appendingPathComponent("long_comp.entered")
+        setenv("FAKE_LLM_COMPLETION_GATE", lGate.path, 1)
+        setenv("FAKE_LLM_COMPLETION_ENTERED", lEntered.path, 1)
+        try await longEngine.debugLLM.ensureStarted()
+        let longCancelTask = Task { try await longEngine.cleanupLongSession(id: longID) }
+        expect(await waitUntilFileExists(lEntered))
+        expect(await longEngine.debugLLM.activeSessionCount == 1)
+        await longEngine.debugLLM.debugSetLastUsedAt(Date(timeIntervalSinceNow: -3600))
+        await longEngine.debugLLM.stopIfIdle(olderThan: 1.0)
+        expect(await longEngine.debugLLM.isRunning, "cleanupLongSession lease must block stopIfIdle")
+        longCancelTask.cancel()
+        try Data("go".utf8).write(to: lGate)
+        var longCancelled = false
+        do { _ = try await longCancelTask.value } catch { longCancelled = true }
+        precondition(longCancelled)
+        expect(await longEngine.debugLLM.activeSessionCount == 0)
+        await longEngine.debugLLM.stop()
+
+        // Between-chunks hold with inFlightCount == 0: lease alone must block stopIfIdle
+        clearScenarioEnv()
+        let betweenEntered = DispatchSemaphore(value: 0)
+        let betweenGate = DispatchSemaphore(value: 0)
+        let betweenTask = Task {
+            try await longEngine.cleanupLongSession(id: longID) { msg in
+                if msg.contains("Cleaning 2 /") {
+                    betweenEntered.signal()
+                    _ = betweenGate.wait(timeout: .now() + 5.0)
+                }
+            }
+        }
+        precondition(betweenEntered.wait(timeout: .now() + 10.0) == .success, "cleanupLongSession must reach chunk 2 progress")
+        expect(await longEngine.debugLLM.inFlightCount == 0, "inFlightCount must be 0 between chunks")
+        expect(await longEngine.debugLLM.activeSessionCount == 1, "activeSessionCount must stay 1 between chunks")
+        await longEngine.debugLLM.debugSetLastUsedAt(Date(timeIntervalSinceNow: -3600))
+        await longEngine.debugLLM.stopIfIdle(olderThan: 1.0)
+        expect(await longEngine.debugLLM.isRunning, "cleanupLongSession lease must block stopIfIdle between chunks when inFlightCount == 0")
+        betweenGate.signal()
+        let betweenRes = try await betweenTask.value
+        precondition(betweenRes.cleanText != nil && !(betweenRes.cleanText?.isEmpty ?? true))
+        expect(await longEngine.debugLLM.activeSessionCount == 0)
+
+        // Store persistence failure during cleanupLongSession releases lease
+        let delBeforeSaveID = "2026-12-27_00-00-01_storefail"
+        let (_, sfAudioURL, sfMDURL) = try longEngine.store.prepareLongSessionDirectory(sessionID: delBeforeSaveID)
+        try Data().write(to: sfAudioURL)
+        let sfRec = LongRecordingRecord(
+            id: delBeforeSaveID, title: "Store Fail", createdAt: 1_798_000_010, updatedAt: 1_798_000_010,
+            durationS: 60, status: "completed", audioPath: sfAudioURL.path, markdownPath: sfMDURL.path,
+            segments: [
+                TranscriptSegment(id: 0, startS: 0, endS: 30, text: segText1),
+                TranscriptSegment(id: 1, startS: 30, endS: 60, text: segText2),
+            ],
+            rawText: "\(segText1)\n\(segText2)", cleanText: nil, asrModel: "fake-asr", llmModel: nil
+        )
+        expect(await longEngine.store.upsertLongSessionAsync(sfRec))
+        let sfEntered = DispatchSemaphore(value: 0)
+        let sfGate = DispatchSemaphore(value: 0)
+        let sfTask = Task {
+            try await longEngine.cleanupLongSession(id: delBeforeSaveID) { msg in
+                if msg.contains("Cleaning 2 /") {
+                    sfEntered.signal()
+                    _ = sfGate.wait(timeout: .now() + 5.0)
+                }
+            }
+        }
+        precondition(sfEntered.wait(timeout: .now() + 10.0) == .success, "Store-fail cleanupLongSession must reach chunk 2")
+        expect(await longEngine.store.deleteLongSessionAsync(id: delBeforeSaveID))
+        sfGate.signal()
+        var storeFailed = false
+        do { _ = try await sfTask.value } catch { storeFailed = true }
+        precondition(storeFailed, "cleanupLongSession must throw when store update fails")
+        expect(await longEngine.debugLLM.activeSessionCount == 0, "LLM lease must release on store failure")
+
+        // Success across multiple chunks
+        clearScenarioEnv()
+        let cleaned = try await longEngine.cleanupLongSession(id: longID)
+        precondition(cleaned.cleanText != nil && !(cleaned.cleanText?.isEmpty ?? true))
+        expect(await longEngine.debugLLM.activeSessionCount == 0)
+        await longEngine.shutdown()
+        print("Worker checks: 4/4 leases verified")
     }
 }
 #endif
