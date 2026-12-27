@@ -322,10 +322,20 @@ struct MenuBarView: View {
                 let anyLocalWarm = (st.asr.state == "warm" && st.asr.pid != nil)
                     || (st.llm.state == "warm" && st.llm.pid != nil)
                 VStack(alignment: .leading, spacing: 4) {
-                    workerRow(title: "ASR", worker: st.asr, reserveUnloadSlot: anyLocalWarm) {
+                    workerRow(
+                        title: "ASR",
+                        worker: st.asr,
+                        reserveUnloadSlot: anyLocalWarm,
+                        disableUnload: controller.isDictating
+                    ) {
                         Task { await controller.unloadASR() }
                     }
-                    workerRow(title: "LLM", worker: st.llm, reserveUnloadSlot: anyLocalWarm) {
+                    workerRow(
+                        title: "LLM",
+                        worker: st.llm,
+                        reserveUnloadSlot: anyLocalWarm,
+                        disableUnload: controller.isDictating || controller.isBusyWithLLMPostProcess
+                    ) {
                         Task { await controller.unloadLLM() }
                     }
                 }
@@ -433,6 +443,7 @@ struct MenuBarView: View {
         title: String,
         worker: WorkerStatus,
         reserveUnloadSlot: Bool,
+        disableUnload: Bool,
         onUnload: @escaping () -> Void
     ) -> some View {
         let isWarm = worker.state == "warm"
@@ -471,8 +482,8 @@ struct MenuBarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(controller.isDictating)
-                .opacity(controller.isDictating ? 0.35 : 1.0)
+                .disabled(disableUnload)
+                .opacity(disableUnload ? 0.35 : 1.0)
                 .help("Unload \(title) from memory")
             } else if reserveUnloadSlot {
                 Color.clear

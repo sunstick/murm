@@ -91,7 +91,7 @@ Click the **`waveform`** icon in the menu bar to:
   - Mail, Outlook, Spark → `email`
   - Cursor, VS Code, Terminal, Ghostty, iTerm2 → `code`
   - Everything else → `default`
-- **Memory & History** — Click **Unload LLM** (drops memory from ~3.3 GB to ~0.8 GB) or **Stop** anytime (models also auto-unload after 10–20 min idle). Click any recent item to copy it again.
+- **Memory & History** — Local ASR and LLM workers load lazily on demand and stay warm in memory by default. Click the per-row eject (`⏏`) button whenever idle to unload either model and free memory. Click any recent item to copy it again.
 
 ---
 
@@ -126,7 +126,7 @@ The optional [`$murm-refine` workflow](bench/README.md) runs separately. Archive
   Drag `Murm.app` into `~/Applications` instead of `/Applications`, then click **Use Clipboard Mode** in the menu bar. Murm will use Carbon `RegisterEventHotKey` (`⌥ + Space`) with zero system permissions required.
 
 - **Lower memory use**
-  Choose Raw mode and unload the LLM. For a smaller cleanup model set both `llm_gguf_repo` and `llm_gguf_file` in `~/.murm/config.json` and relaunch. The old `llm_model_repo` setting no longer controls the app.
+  Choose Raw mode and use the per-row eject (`⏏`) button when idle to unload local models. To re-enable automatic idle unloading, set `llm_idle_unload_s` and/or `asr_idle_unload_s` (in seconds; `0` disables) in `~/.murm/config.json` alongside `"idle_policy_version": 2` (unversioned legacy configs are reset once on upgrade to the stay-warm default), then relaunch Murm for edits to take effect. For a smaller cleanup model set both `llm_gguf_repo` and `llm_gguf_file` in `~/.murm/config.json` and relaunch. The old `llm_model_repo` setting no longer controls the app.
 
 - **Uninstall**
   Quit Murm and move the app to Trash. Keep `~/.murm` to retain history, recordings, vocabulary, settings and model downloads. Removing that directory also removes archived cases. Hugging Face caches may be shared by other apps.

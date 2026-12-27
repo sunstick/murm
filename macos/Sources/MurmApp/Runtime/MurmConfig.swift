@@ -1,7 +1,10 @@
+import CoreFoundation
 import Foundation
 
 /// Runtime configuration stored in `~/.murm/config.json`, preserving legacy keys.
 struct MurmConfig: Sendable {
+    static let currentIdlePolicyVersion = 2
+
     var asrModelRepo: String = "mlx-community/Qwen3-ASR-1.7B-6bit"
     var asrCacheLimitMB: Int = 256
     var asrDecodeIntervalMS: Int = 250
@@ -18,9 +21,20 @@ struct MurmConfig: Sendable {
     var llmMaxTokens: Int = 384
     var llmCacheRAMMB: Int = 512
 
-    // Idle auto-unload policy (seconds; 0 disables)
-    var llmIdleUnloadS: Double = 600
-    var asrIdleUnloadS: Double = 1200
+    // Idle auto-unload policy (seconds; nil inherits default 0, which disables)
+    var idlePolicyVersion: Int = MurmConfig.currentIdlePolicyVersion
+    var llmIdleUnloadOverrideS: Double? = nil
+    var asrIdleUnloadOverrideS: Double? = nil
+
+    var llmIdleUnloadS: Double {
+        get { llmIdleUnloadOverrideS ?? 0 }
+        set { llmIdleUnloadOverrideS = Self.sanitizeAssignedIdleSeconds(newValue) }
+    }
+
+    var asrIdleUnloadS: Double {
+        get { asrIdleUnloadOverrideS ?? 0 }
+        set { asrIdleUnloadOverrideS = Self.sanitizeAssignedIdleSeconds(newValue) }
+    }
 
     var recordings = RecordingPolicy()
 
@@ -45,6 +59,39 @@ struct MurmConfig: Sendable {
             .replacingOccurrences(of: ".gguf", with: "", options: .caseInsensitive)
     }
 
+    // MARK: - Idle Policy Parsing
+
+    enum ParsedIdlePolicyVersion: Equatable {
+        case absent
+        case valid(Int)
+        case invalid
+    }
+
+    private static func sanitizeAssignedIdleSeconds(_ value: Double) -> Double? {
+        guard value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    static func parseIdleUnloadSeconds(_ raw: Any?) -> Double? {
+        guard let num = raw as? NSNumber else { return nil }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+        let value = num.doubleValue
+        guard value.isFinite, value >= 0 else { return nil }
+        return value == 0 ? 0 : value
+    }
+
+    static func parseIdlePolicyVersion(in dict: [String: Any]) -> ParsedIdlePolicyVersion {
+        guard let raw = dict["idle_policy_version"] else { return .absent }
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
+            return .invalid
+        }
+        let value = num.doubleValue
+        guard value.isFinite, value.rounded() == value, let intValue = Int(exactly: value), intValue >= 0 else {
+            return .invalid
+        }
+        return .valid(intValue)
+    }
+
     // MARK: - Paths
 
     static var murmHome: URL {
@@ -59,68 +106,210 @@ struct MurmConfig: Sendable {
     static var modelsDir: URL { murmHome.appendingPathComponent("models", isDirectory: true) }
     static var transcriptsDir: URL { murmHome.appendingPathComponent("transcripts", isDirectory: true) }
 
+    // MARK: - Serialized JSON File Access (single non-recursive lock)
+
+    private static let fileLock = NSLock()
+
+    private static func isFileNotFound(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == CocoaError.fileReadNoSuchFile.rawValue {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == ENOENT {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSPOSIXErrorDomain && underlying.code == ENOENT
+        {
+            return true
+        }
+        return false
+    }
+
+    private static func redactedErrorDescription(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.domain) code \(nsError.code)"
+    }
+
+    private static func logDiagnostic(_ message: String) {
+        fputs("\(message)\n", stderr)
+    }
+
+    private static func readJSONObjectLocked(at url: URL) throws -> [String: Any]? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            if isFileNotFound(error) {
+                return nil
+            }
+            throw error
+        }
+        let parsed = try JSONSerialization.jsonObject(with: data)
+        guard let dict = parsed as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return dict
+    }
+
+    private static func writeJSONObjectLocked(_ dict: [String: Any], to url: URL) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        var data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+        data.append(0x0A)
+        try data.write(to: url, options: .atomic)
+    }
+
+    private enum ConfigPatchAbort: Error {
+        case invalidIdlePolicyVersion
+    }
+
+    static func patchConfigFile(
+        at url: URL = MurmConfig.configURL,
+        createIfMissing: Bool = false,
+        mutate: (inout [String: Any]) throws -> Void
+    ) throws {
+        fileLock.lock()
+        defer { fileLock.unlock() }
+
+        var dict: [String: Any]
+        if let existing = try readJSONObjectLocked(at: url) {
+            dict = existing
+        } else if createIfMissing {
+            dict = [:]
+        } else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        try mutate(&dict)
+        try writeJSONObjectLocked(dict, to: url)
+    }
+
+    static func updateLocalLLMModel(repo: String, file: String, at url: URL = MurmConfig.configURL) throws {
+        try patchConfigFile(at: url, createIfMissing: true) { dict in
+            dict["llm_gguf_repo"] = repo
+            dict["llm_gguf_file"] = file
+        }
+    }
+
     // MARK: - Load / Save (preserving unknown keys for compatibility)
 
     static func load() -> MurmConfig {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: murmHome, withIntermediateDirectories: true)
+        load(from: configURL)
+    }
 
-        var cfg = MurmConfig()
-        guard let data = try? Data(contentsOf: configURL),
-              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else {
-            if fm.fileExists(atPath: configURL.path) {
-                // Never silently override a recording opt-out in an unreadable file.
-                cfg.recordings.enabled = false
-            } else {
-                cfg.save()
+    static func load(from url: URL) -> MurmConfig {
+        fileLock.lock()
+        defer { fileLock.unlock() }
+
+        let existingDict: [String: Any]?
+        do {
+            existingDict = try readJSONObjectLocked(at: url)
+        } catch {
+            // Never silently override a recording opt-out or modify an unreadable/corrupt file.
+            logDiagnostic("MurmConfig: failed to read config (\(redactedErrorDescription(error))); failing closed.")
+            var cfg = MurmConfig()
+            cfg.recordings.enabled = false
+            cfg.llmIdleUnloadOverrideS = nil
+            cfg.asrIdleUnloadOverrideS = nil
+            return cfg
+        }
+
+        // Case 1: Confirmed missing file — write default v2 config without timer keys.
+        guard let dict = existingDict else {
+            let cfg = MurmConfig()
+            var defaults: [String: Any] = [:]
+            cfg.applyFields(to: &defaults, includeIdlePolicy: true)
+            do {
+                try writeJSONObjectLocked(defaults, to: url)
+            } catch {
+                logDiagnostic("MurmConfig: failed to write default config (\(redactedErrorDescription(error))); using in-memory defaults.")
             }
             return cfg
         }
 
-        if let v = dict["asr_model_repo"] as? String, !v.isEmpty { cfg.asrModelRepo = v }
-        if let v = dict["asr_cache_limit_mb"] as? Int { cfg.asrCacheLimitMB = v }
-        if let v = dict["asr_decode_interval_ms"] as? Int { cfg.asrDecodeIntervalMS = v }
-        if let v = dict["asr_first_decode_ms"] as? Int { cfg.asrFirstDecodeMS = v }
-        if let v = dict["asr_max_segment_seconds"] as? Double { cfg.asrMaxSegmentSeconds = v }
-        else if let v = dict["asr_max_segment_seconds"] as? Int { cfg.asrMaxSegmentSeconds = Double(v) }
-        if let v = dict["asr_short_utterance_full_decode_s"] as? Double { cfg.asrShortUtteranceFullDecodeS = v }
-        else if let v = dict["asr_short_utterance_full_decode_s"] as? Int { cfg.asrShortUtteranceFullDecodeS = Double(v) }
+        // Case 3: Valid JSON object dictionary.
+        var cfg = MurmConfig()
+        let decodedDict: [String: Any]
 
-        if let v = dict["llm_gguf_repo"] as? String, !v.isEmpty { cfg.llmGGUFRepo = v }
-        if let v = dict["llm_gguf_file"] as? String, !v.isEmpty { cfg.llmGGUFFile = v }
-        if let v = dict["llm_api_base_url"] as? String { cfg.llmAPIBaseURL = v }
-        if let v = dict["llm_api_key"] as? String { cfg.llmAPIKey = v }
-        if let v = dict["llm_api_model"] as? String { cfg.llmAPIModel = v }
-        if let v = dict["llm_max_tokens"] as? Int { cfg.llmMaxTokens = v }
-        if let v = dict["llm_cache_ram_mb"] as? Int { cfg.llmCacheRAMMB = v }
-        else if let v = dict["llm_cache_limit_mb"] as? Int { cfg.llmCacheRAMMB = v }
+        switch parseIdlePolicyVersion(in: dict) {
+        case .absent:
+            var migrated = dict
+            migrated.removeValue(forKey: "llm_idle_unload_s")
+            migrated.removeValue(forKey: "asr_idle_unload_s")
+            migrated["idle_policy_version"] = currentIdlePolicyVersion
+            do {
+                try writeJSONObjectLocked(migrated, to: url)
+            } catch {
+                logDiagnostic("MurmConfig: failed to migrate idle policy to v\(currentIdlePolicyVersion) (\(redactedErrorDescription(error))); using in-memory defaults.")
+            }
+            cfg.idlePolicyVersion = currentIdlePolicyVersion
+            cfg.llmIdleUnloadOverrideS = nil
+            cfg.asrIdleUnloadOverrideS = nil
+            decodedDict = migrated
 
-        if let v = dict["llm_idle_unload_s"] as? Double { cfg.llmIdleUnloadS = v }
-        else if let v = dict["llm_idle_unload_s"] as? Int { cfg.llmIdleUnloadS = Double(v) }
-        if let v = dict["asr_idle_unload_s"] as? Double { cfg.asrIdleUnloadS = v }
-        else if let v = dict["asr_idle_unload_s"] as? Int { cfg.asrIdleUnloadS = Double(v) }
+        case .valid(let v) where v < currentIdlePolicyVersion:
+            var migrated = dict
+            migrated.removeValue(forKey: "llm_idle_unload_s")
+            migrated.removeValue(forKey: "asr_idle_unload_s")
+            migrated["idle_policy_version"] = currentIdlePolicyVersion
+            do {
+                try writeJSONObjectLocked(migrated, to: url)
+            } catch {
+                logDiagnostic("MurmConfig: failed to migrate idle policy from v\(v) to v\(currentIdlePolicyVersion) (\(redactedErrorDescription(error))); using in-memory defaults.")
+            }
+            cfg.idlePolicyVersion = currentIdlePolicyVersion
+            cfg.llmIdleUnloadOverrideS = nil
+            cfg.asrIdleUnloadOverrideS = nil
+            decodedDict = migrated
 
-        cfg.recordings = RecordingPolicy(dict)
-        if let v = dict["default_mode"] as? String, !v.isEmpty { cfg.defaultMode = v }
-        if let v = dict["sample_rate"] as? Int { cfg.sampleRate = v }
-        if let v = dict["channels"] as? Int { cfg.channels = v }
-        if let v = dict["asr_binary"] as? String, !v.isEmpty { cfg.configuredASRBinary = v }
-        if let v = dict["llama_binary"] as? String, !v.isEmpty { cfg.configuredLlamaBinary = v }
+        case .valid(let v):
+            cfg.idlePolicyVersion = v
+            cfg.llmIdleUnloadOverrideS = parseIdleUnloadSeconds(dict["llm_idle_unload_s"])
+            cfg.asrIdleUnloadOverrideS = parseIdleUnloadSeconds(dict["asr_idle_unload_s"])
+            decodedDict = dict
 
+        case .invalid:
+            logDiagnostic("MurmConfig: invalid idle_policy_version; preserving file untouched and using in-memory idle defaults.")
+            cfg.idlePolicyVersion = currentIdlePolicyVersion
+            cfg.llmIdleUnloadOverrideS = nil
+            cfg.asrIdleUnloadOverrideS = nil
+            decodedDict = dict
+        }
+
+        cfg.decodeCommonFields(from: decodedDict)
         return cfg
     }
 
-    func save() {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: Self.murmHome, withIntermediateDirectories: true)
+    private mutating func decodeCommonFields(from dict: [String: Any]) {
+        if let v = dict["asr_model_repo"] as? String, !v.isEmpty { asrModelRepo = v }
+        if let v = dict["asr_cache_limit_mb"] as? Int { asrCacheLimitMB = v }
+        if let v = dict["asr_decode_interval_ms"] as? Int { asrDecodeIntervalMS = v }
+        if let v = dict["asr_first_decode_ms"] as? Int { asrFirstDecodeMS = v }
+        if let v = dict["asr_max_segment_seconds"] as? Double { asrMaxSegmentSeconds = v }
+        else if let v = dict["asr_max_segment_seconds"] as? Int { asrMaxSegmentSeconds = Double(v) }
+        if let v = dict["asr_short_utterance_full_decode_s"] as? Double { asrShortUtteranceFullDecodeS = v }
+        else if let v = dict["asr_short_utterance_full_decode_s"] as? Int { asrShortUtteranceFullDecodeS = Double(v) }
 
-        var dict: [String: Any] = [:]
-        if let existing = try? Data(contentsOf: Self.configURL),
-           let parsed = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any]
-        {
-            dict = parsed
-        }
+        if let v = dict["llm_gguf_repo"] as? String, !v.isEmpty { llmGGUFRepo = v }
+        if let v = dict["llm_gguf_file"] as? String, !v.isEmpty { llmGGUFFile = v }
+        if let v = dict["llm_api_base_url"] as? String { llmAPIBaseURL = v }
+        if let v = dict["llm_api_key"] as? String { llmAPIKey = v }
+        if let v = dict["llm_api_model"] as? String { llmAPIModel = v }
+        if let v = dict["llm_max_tokens"] as? Int { llmMaxTokens = v }
+        if let v = dict["llm_cache_ram_mb"] as? Int { llmCacheRAMMB = v }
+        else if let v = dict["llm_cache_limit_mb"] as? Int { llmCacheRAMMB = v }
+
+        recordings = RecordingPolicy(dict)
+        if let v = dict["default_mode"] as? String, !v.isEmpty { defaultMode = v }
+        if let v = dict["sample_rate"] as? Int { sampleRate = v }
+        if let v = dict["channels"] as? Int { channels = v }
+        if let v = dict["asr_binary"] as? String, !v.isEmpty { configuredASRBinary = v }
+        if let v = dict["llama_binary"] as? String, !v.isEmpty { configuredLlamaBinary = v }
+    }
+
+    private func applyFields(to dict: inout [String: Any], includeIdlePolicy: Bool) {
         recordings.apply(to: &dict)
         dict["asr_model_repo"] = asrModelRepo
         dict["asr_cache_limit_mb"] = asrCacheLimitMB
@@ -135,16 +324,45 @@ struct MurmConfig: Sendable {
         if !llmAPIModel.isEmpty { dict["llm_api_model"] = llmAPIModel }
         dict["llm_max_tokens"] = llmMaxTokens
         dict["llm_cache_ram_mb"] = llmCacheRAMMB
-        dict["llm_idle_unload_s"] = Int(llmIdleUnloadS)
-        dict["asr_idle_unload_s"] = Int(asrIdleUnloadS)
+        if includeIdlePolicy {
+            dict["idle_policy_version"] = max(idlePolicyVersion, Self.currentIdlePolicyVersion)
+            if let v = llmIdleUnloadOverrideS, v.isFinite, v >= 0 {
+                dict["llm_idle_unload_s"] = v
+            } else {
+                dict.removeValue(forKey: "llm_idle_unload_s")
+            }
+            if let v = asrIdleUnloadOverrideS, v.isFinite, v >= 0 {
+                dict["asr_idle_unload_s"] = v
+            } else {
+                dict.removeValue(forKey: "asr_idle_unload_s")
+            }
+        }
         dict["default_mode"] = defaultMode
         dict["sample_rate"] = sampleRate
         dict["channels"] = channels
+    }
 
-        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
-            var out = data
-            out.append(0x0A)
-            try? out.write(to: Self.configURL, options: .atomic)
+    func save() {
+        save(to: Self.configURL)
+    }
+
+    func save(to url: URL) {
+        do {
+            try Self.patchConfigFile(at: url, createIfMissing: true) { dict in
+                switch Self.parseIdlePolicyVersion(in: dict) {
+                case .invalid:
+                    throw Self.ConfigPatchAbort.invalidIdlePolicyVersion
+                case .valid(let existingV) where existingV > Self.currentIdlePolicyVersion:
+                    applyFields(to: &dict, includeIdlePolicy: false)
+                    dict["idle_policy_version"] = existingV
+                case .absent, .valid:
+                    applyFields(to: &dict, includeIdlePolicy: true)
+                }
+            }
+        } catch Self.ConfigPatchAbort.invalidIdlePolicyVersion {
+            Self.logDiagnostic("MurmConfig: invalid idle_policy_version; refusing full save and preserving file untouched.")
+        } catch {
+            Self.logDiagnostic("MurmConfig: failed to save config (\(Self.redactedErrorDescription(error))).")
         }
     }
 
@@ -229,15 +447,8 @@ struct RecordingPolicy: Equatable, Sendable {
     }
 
     func save(to url: URL) throws {
-        var json: [String: Any] = [:]
-        if FileManager.default.fileExists(atPath: url.path) {
-            guard let existing = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
-            else { throw CocoaError(.fileReadCorruptFile) }
-            json = existing
+        try MurmConfig.patchConfigFile(at: url, createIfMissing: true) { json in
+            apply(to: &json)
         }
-        apply(to: &json)
-        var data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
-        data.append(0x0a)
-        try data.write(to: url, options: .atomic)
     }
 }
