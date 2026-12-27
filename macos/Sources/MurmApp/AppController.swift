@@ -87,6 +87,7 @@ final class AppController: ObservableObject {
     @Published var isLongFinalizing: Bool = false
     @Published var isTogglingLongPause: Bool = false
     @Published var longPostProcessStatusByID: [String: String] = [:]
+    @Published private(set) var renamingLongSessionIDs: Set<String> = []
     @Published var selectedLongSessionID: String?
     @Published var hasMicPermission: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
@@ -115,7 +116,8 @@ final class AppController: ObservableObject {
     private var activeCommitTask: Task<DictationResult, Error>?
     private var activeLongSession: LongRecordingSession?
     private var longSessionStartTask: Task<LongRecordingSession, Error>?
-    private var longSessionGenID: UInt64 = 0
+    private var longListState = LongSessionListState()
+    private var longSessionGenID: UInt64 { longListState.liveGenID }
     private var activeAudioOwnerID: UInt64 = 0
     private var activeDictationSinkID: UInt64?
     private var activeDictationAudioOwnerID: UInt64?
@@ -881,12 +883,11 @@ final class AppController: ObservableObject {
             return
         }
 
-        longSessionGenID &+= 1
-        let genID = longSessionGenID
+        let genID = longListState.advanceLiveGeneration()
+        syncLongSessionState()
 
         activeLongSession = nil
         longSessionStartTask = nil
-        activeLongSessionRecord = nil
         activeLongPartialText = ""
         activeLongElapsedS = 0
         activeLongSilenceCountdownS = nil
@@ -952,7 +953,12 @@ final class AppController: ObservableObject {
                       self.longSessionGenID == genID,
                       self.isLongRecording || self.isLongFinalizing
                 else { return }
-                self.activeLongSessionRecord = update.record
+                guard self.longListState.applyLiveUpdate(
+                    genID: genID,
+                    revision: update.revision,
+                    record: update.record
+                ) else { return }
+                self.syncLongSessionState()
                 self.activeLongPartialText = update.livePartialText
                 self.activeLongElapsedS = update.elapsedSeconds
                 if self.activeLongSilenceCountdownS != update.silenceCountdownSeconds {
@@ -966,7 +972,6 @@ final class AppController: ObservableObject {
                     self.livePreview = hudText
                     self.hud.reposition()
                 }
-                self.upsertLongSessionInList(update.record)
             }
         }
         let onStatus: @Sendable (RuntimeStatusSource, String) -> Void = { [weak self] source, msg in
@@ -1118,9 +1123,9 @@ final class AppController: ObservableObject {
         }
 
         guard let sess else {
-            longSessionGenID &+= 1
+            longListState.advanceLiveGeneration()
+            syncLongSessionState()
             isLongFinalizing = false
-            activeLongSessionRecord = nil
             activeLongPartialText = ""
             activeLongElapsedS = 0
             clearDictationStatusText()
@@ -1139,9 +1144,10 @@ final class AppController: ObservableObject {
         guard longSessionGenID == genID else { return }
 
         // Advance generation so no late-arriving async `onUpdate` task can resurrect `activeLongSessionRecord`.
-        longSessionGenID &+= 1
+        longListState.advanceLiveGeneration()
+        longListState.upsert(saved)
+        syncLongSessionState()
         isLongFinalizing = false
-        activeLongSessionRecord = nil
         activeLongPartialText = ""
         activeLongElapsedS = 0
         activeLongSilenceCountdownS = nil
@@ -1149,7 +1155,6 @@ final class AppController: ObservableObject {
         clearDictationStatusText()
         clearHUDNotice()
 
-        upsertLongSessionInList(saved)
         selectedLongSessionID = saved.id
 
         if saved.status == "failed" || finishFailure != nil {
@@ -1168,8 +1173,10 @@ final class AppController: ObservableObject {
     }
 
     func refreshLongSessions() async {
+        let token = longListState.beginRefresh()
         let fetched = await engine.listLongSessionsAsync(limit: 100)
-        longSessions = fetched
+        guard longListState.applyRefresh(token: token, fetched: fetched) else { return }
+        syncLongSessionState()
         if selectedLongSessionID == nil {
             selectedLongSessionID = fetched.first?.id
         }
@@ -1185,24 +1192,118 @@ final class AppController: ObservableObject {
         longRecordingsWindow.show()
     }
 
-    func renameLongSession(id: String, title: String) async {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if activeLongSessionRecord?.id == id, let live = activeLongSession {
-            await live.updateTitle(trimmed)
-        } else if let updated = await engine.renameLongSessionAsync(id: id, title: trimmed) {
-            upsertLongSessionInList(updated)
+    @discardableResult
+    func renameLongSession(id: String, title: String) async -> LongSessionRenameOutcome {
+        guard longListState.canStartRename(id: id) else {
+            let msg = "Another action is in progress for this session"
+            showErrorToast(msg)
+            return .failed(msg)
         }
+        longListState.renamingIDs.insert(id)
+        syncLongSessionState()
+        defer {
+            longListState.renamingIDs.remove(id)
+            syncLongSessionState()
+        }
+
+        let currentRow = longListState.sessions.first(where: { $0.id == id })
+        let isLiveTarget = (longListState.activeLiveRecord?.id == id) || (currentRow?.isLive == true)
+
+        if isLiveTarget {
+            if isLongFinalizing {
+                let msg = "Wait for recording to finish saving before renaming"
+                showErrorToast(msg)
+                return .failed(msg)
+            }
+            let expectedGenID = longSessionGenID
+            var live = activeLongSession
+            if live == nil, let startTask = longSessionStartTask {
+                live = try? await startTask.value
+            }
+            guard let live,
+                  await live.sessionID == id,
+                  longSessionGenID == expectedGenID,
+                  !isLongFinalizing
+            else {
+                let msg = isLongFinalizing
+                    ? "Wait for recording to finish saving before renaming"
+                    : "Recording session is not ready to rename"
+                showErrorToast(msg)
+                return .failed(msg)
+            }
+
+            let result = await live.updateTitle(title)
+            switch result {
+            case .updated(let updated, let rev, let changed):
+                if longSessionGenID == expectedGenID {
+                    longListState.applyLiveUpdate(genID: expectedGenID, revision: rev, record: updated)
+                    syncLongSessionState()
+                    return changed ? .renamed(updated) : .unchanged(updated)
+                } else {
+                    await refreshLongSessions()
+                    let latest = longListState.sessions.first(where: { $0.id == id }) ?? updated
+                    return changed ? .renamed(latest) : .unchanged(latest)
+                }
+            case .failed:
+                let msg = "Failed to rename session"
+                showErrorToast(msg)
+                return .failed(msg)
+            case .notActive:
+                if isLongFinalizing {
+                    let msg = "Wait for recording to finish saving before renaming"
+                    showErrorToast(msg)
+                    return .failed(msg)
+                }
+                // Fall through to archived path (which enforces allowLive: false).
+            }
+        }
+
+        guard let existing = longListState.sessions.first(where: { $0.id == id }) else {
+            let msg = "Session no longer exists"
+            showErrorToast(msg)
+            return .failed(msg)
+        }
+        if title == existing.title {
+            return .unchanged(existing)
+        }
+        guard let normalized = LongRecordingRecord.normalizedTitle(title) else {
+            let msg = "Title cannot be empty"
+            showErrorToast(msg)
+            return .failed(msg)
+        }
+        if normalized == existing.title {
+            return .unchanged(existing)
+        }
+        guard let updated = await engine.renameLongSessionAsync(id: id, title: title) else {
+            let msg = "Failed to rename session"
+            showErrorToast(msg)
+            return .failed(msg)
+        }
+        guard let merged = longListState.mergeExistingRename(updated) else {
+            let msg = "Session no longer exists"
+            showErrorToast(msg)
+            return .failed(msg)
+        }
+        syncLongSessionState()
+        return .renamed(merged)
     }
 
     func deleteLongSession(id: String) async {
         guard activeLongSessionRecord?.id != id else { return }
+        guard longListState.canStartDelete(id: id) else {
+            showErrorToast("Wait for rename to finish before deleting")
+            return
+        }
         guard longPostProcessStatusByID[id] == nil else {
             showErrorToast("Wait for LLM processing to finish before deleting")
             return
         }
+        longListState.deletingIDs.insert(id)
+        defer { longListState.deletingIDs.remove(id) }
+
         if await engine.deleteLongSessionAsync(id: id) {
-            longSessions.removeAll { $0.id == id }
+            longListState.removeSession(id: id)
+            syncLongSessionState()
             if selectedLongSessionID == id {
                 selectedLongSessionID = longSessions.first?.id
             }
@@ -1218,20 +1319,32 @@ final class AppController: ObservableObject {
         deleteOriginals: Bool = false
     ) async -> LongRecordingRecord? {
         let uniqueIDs = Array(Set(ids))
+        guard longListState.canStartCombine(ids: uniqueIDs) else {
+            showErrorToast("Wait for rename to finish before combining")
+            return nil
+        }
         if uniqueIDs.contains(where: { longPostProcessStatusByID[$0] != nil }) {
             showErrorToast("Wait for LLM cleanup to finish before combining")
             return nil
         }
+        longListState.combiningIDs.formUnion(uniqueIDs)
+        defer { longListState.combiningIDs.subtract(uniqueIDs) }
+
         do {
-            let combined = try await engine.combineLongSessionsAsync(
+            let result = try await engine.combineLongSessionsAsync(
                 ids: uniqueIDs,
                 title: title,
                 deleteOriginals: deleteOriginals
             )
+            longListState.applyCombine(
+                combined: result.combined,
+                deletedOriginalIDs: result.deletedOriginalIDs
+            )
+            syncLongSessionState()
+            selectedLongSessionID = result.combined.id
+            showDoneToast("Combined sessions · \(result.combined.formattedDuration)")
             await refreshLongSessions()
-            selectedLongSessionID = combined.id
-            showDoneToast("Combined sessions · \(combined.formattedDuration)")
-            return combined
+            return result.combined
         } catch {
             lastError = error.localizedDescription
             showErrorToast("Combine failed: \(error.localizedDescription)")
@@ -1250,7 +1363,9 @@ final class AppController: ObservableObject {
                     self?.longPostProcessStatusByID[id] = status
                 }
             }
-            upsertLongSessionInList(updated)
+            if longListState.mergeExistingPostProcess(updated) != nil {
+                syncLongSessionState()
+            }
             await refreshStatus()
         } catch {
             lastError = error.localizedDescription
@@ -1258,11 +1373,15 @@ final class AppController: ObservableObject {
         }
     }
 
-    private func upsertLongSessionInList(_ record: LongRecordingRecord) {
-        if let idx = longSessions.firstIndex(where: { $0.id == record.id }) {
-            longSessions[idx] = record
-        } else {
-            longSessions.insert(record, at: 0)
+    private func syncLongSessionState() {
+        if longSessions != longListState.sessions {
+            longSessions = longListState.sessions
+        }
+        if activeLongSessionRecord != longListState.activeLiveRecord {
+            activeLongSessionRecord = longListState.activeLiveRecord
+        }
+        if renamingLongSessionIDs != longListState.renamingIDs {
+            renamingLongSessionIDs = longListState.renamingIDs
         }
     }
 

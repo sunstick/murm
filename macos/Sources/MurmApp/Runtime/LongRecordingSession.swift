@@ -255,6 +255,14 @@ struct LongRecordingUpdate: Sendable {
     let livePartialText: String
     let elapsedSeconds: Double
     let silenceCountdownSeconds: Int?
+    let revision: UInt64
+}
+
+/// Result of attempting to rename an active `LongRecordingSession`.
+enum LongSessionTitleUpdateResult: Sendable, Equatable {
+    case updated(LongRecordingRecord, revision: UInt64, changed: Bool)
+    case notActive
+    case failed
 }
 
 /// Continuous disk-backed long recording session with real-time segmented ASR streaming.
@@ -271,6 +279,8 @@ actor LongRecordingSession {
     private let onStatus: (@Sendable (RuntimeStatusSource, String) -> Void)?
     private let onSilenceAutoStop: (@Sendable () -> Void)?
     private let openRealtimeFn: @Sendable () async throws -> URLSessionWebSocketTask
+    private let persistRecordFn: @Sendable (LongRecordingRecord) async -> Bool
+    private let onStoreWriteGateQueuedForTesting: (@Sendable (Int) -> Void)?
 
     private var record: LongRecordingRecord
     private var silenceTracker: SilenceTracker
@@ -293,6 +303,9 @@ actor LongRecordingSession {
     private var lastElapsedEmitAt: Date = .distantPast
     private var completedWaiter: CheckedContinuation<Void, Never>?
     private var wsCompleted: Bool = false
+    private var updateRevision: UInt64 = 0
+    private var storeWriteBusy: Bool = false
+    private var storeWriteWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
         config: MurmConfig,
@@ -305,7 +318,9 @@ actor LongRecordingSession {
         onUpdate: @escaping @Sendable (LongRecordingUpdate) -> Void,
         onStatus: (@Sendable (RuntimeStatusSource, String) -> Void)? = nil,
         onSilenceAutoStop: (@Sendable () -> Void)? = nil,
-        openRealtimeFn: (@Sendable () async throws -> URLSessionWebSocketTask)? = nil
+        openRealtimeFn: (@Sendable () async throws -> URLSessionWebSocketTask)? = nil,
+        persistRecordFn: (@Sendable (LongRecordingRecord) async -> Bool)? = nil,
+        onStoreWriteGateQueuedForTesting: (@Sendable (Int) -> Void)? = nil
     ) {
         self.config = config
         self.store = store
@@ -326,6 +341,10 @@ actor LongRecordingSession {
             )
             return socket
         }
+        self.persistRecordFn = persistRecordFn ?? { rec in
+            await store.upsertLongSessionAsync(rec)
+        }
+        self.onStoreWriteGateQueuedForTesting = onStoreWriteGateQueuedForTesting
     }
 
     var sessionID: String { record.id }
@@ -344,8 +363,13 @@ actor LongRecordingSession {
     }
 
     func start(pcmStream: AsyncStream<Data>) async {
-        _ = await store.upsertLongSessionAsync(record)
-        emitUpdate()
+        await withStoreWriteGate {
+            guard !isClosed, !isStopping else { return }
+            _ = await persistRecordFn(record)
+        }
+        if !isClosed {
+            emitUpdate()
+        }
 
         if let ws {
             startRelayTask(for: ws)
@@ -386,7 +410,10 @@ actor LongRecordingSession {
         }
         // Re-check after suspension: `finish()` may have run while `sendRealtimeEvent` was in flight.
         guard !isClosed, !isStopping else { return }
-        _ = await store.upsertLongSessionAsync(record)
+        await withStoreWriteGate {
+            guard !isClosed, !isStopping else { return }
+            _ = await persistRecordFn(record)
+        }
         guard !isClosed, !isStopping else { return }
         emitUpdate()
     }
@@ -399,7 +426,10 @@ actor LongRecordingSession {
         record.status = "recording"
         currentSegmentStartS = wavWriter.durationSeconds
         record.updatedAt = Date().timeIntervalSince1970
-        _ = await store.upsertLongSessionAsync(record)
+        await withStoreWriteGate {
+            guard !isClosed, !isStopping else { return }
+            _ = await persistRecordFn(record)
+        }
         guard !isClosed, !isStopping else { return }
         emitUpdate()
     }
@@ -413,15 +443,49 @@ actor LongRecordingSession {
         emitUpdate()
     }
 
-    func updateTitle(_ title: String) async {
-        guard !isClosed else { return }
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        record.title = trimmed
-        record.updatedAt = Date().timeIntervalSince1970
-        _ = await store.upsertLongSessionAsync(record)
-        guard !isClosed else { return }
-        emitUpdate()
+    func updateTitle(_ title: String) async -> LongSessionTitleUpdateResult {
+        guard !isClosed, !isStopping else { return .notActive }
+        if title != record.title && LongRecordingRecord.normalizedTitle(title) == nil {
+            return .failed
+        }
+        return await withStoreWriteGate {
+            guard !isClosed, !isStopping else { return .notActive }
+            if title == record.title {
+                return .updated(record, revision: updateRevision, changed: false)
+            }
+            guard let normalized = LongRecordingRecord.normalizedTitle(title) else {
+                return .failed
+            }
+            if normalized == record.title {
+                return .updated(record, revision: updateRevision, changed: false)
+            }
+
+            // Never mutate `self.record` before persistence succeeds so concurrent reads and
+            // emitted updates only ever observe committed titles.
+            var candidate = record
+            candidate.title = normalized
+            candidate.updatedAt = max(record.updatedAt, Date().timeIntervalSince1970)
+            let persisted = await persistRecordFn(candidate)
+            guard persisted else {
+                return .failed
+            }
+
+            record.title = normalized
+            record.updatedAt = max(record.updatedAt, candidate.updatedAt)
+
+            if (record.segments.count != candidate.segments.count
+                || record.status != candidate.status
+                || record.rawText != candidate.rawText)
+                && !isClosed && !isStopping
+            {
+                _ = await persistRecordFn(record)
+            }
+
+            if !isClosed {
+                emitUpdate()
+            }
+            return .updated(record, revision: updateRevision, changed: true)
+        }
     }
 
     /// Finishes draining 100% of remaining PCM to disk, flushes the final ASR segment,
@@ -465,7 +529,6 @@ actor LongRecordingSession {
         }
         livePartialText = ""
 
-        isClosed = true
         relayTask?.cancel()
         relayTask = nil
         ws?.cancel(with: .normalClosure, reason: nil)
@@ -478,18 +541,24 @@ actor LongRecordingSession {
             closeError = error
         }
 
-        let diskError = wavWriter.lastWriteError ?? closeError
-        record.durationS = wavWriter.durationSeconds
-        record.status = diskError == nil ? "completed" : "failed"
-        record.updatedAt = Date().timeIntervalSince1970
-        let persisted = await store.upsertLongSessionAsync(record)
-        if let diskError {
-            lastFailureReason = "Audio save failed: \(diskError.localizedDescription)"
-        } else if !persisted {
-            record.status = "failed"
-            lastFailureReason = "Failed to save transcript to database or disk."
-        } else {
-            lastFailureReason = nil
+        // Acquire the store write gate so any already-accepted in-flight `updateTitle` commits
+        // before final persistence and its title is preserved in `self.record`.
+        await withStoreWriteGate {
+            isClosed = true
+            let diskError = wavWriter.lastWriteError ?? closeError
+            record.durationS = wavWriter.durationSeconds
+            record.status = diskError == nil ? "completed" : "failed"
+            record.updatedAt = max(record.updatedAt, Date().timeIntervalSince1970)
+            let persisted = await persistRecordFn(record)
+            if let diskError {
+                lastFailureReason = "Audio save failed: \(diskError.localizedDescription)"
+            } else if !persisted {
+                record.status = "failed"
+                lastFailureReason = "Failed to save transcript to database or disk."
+            } else {
+                lastFailureReason = nil
+            }
+            emitUpdate()
         }
         await endASRSessionOnce()
         return record
@@ -676,8 +745,33 @@ actor LongRecordingSession {
         record.updatedAt = Date().timeIntervalSince1970
     }
 
+    /// Strict FIFO actor-isolated gate serializing all store writes (`start`, `pause`, `resume`,
+    /// `persistSnapshot`, `updateTitle`, `finish`). Never used by `consumeDiskPCMChunk` or `sendASRChunk`.
+    private func withStoreWriteGate<T>(_ body: () async -> T) async -> T {
+        if storeWriteBusy {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                storeWriteWaiters.append(cont)
+                onStoreWriteGateQueuedForTesting?(storeWriteWaiters.count)
+            }
+        } else {
+            storeWriteBusy = true
+        }
+        defer {
+            if !storeWriteWaiters.isEmpty {
+                let next = storeWriteWaiters.removeFirst()
+                next.resume()
+            } else {
+                storeWriteBusy = false
+            }
+        }
+        return await body()
+    }
+
     private func persistSnapshot() async {
-        await store.upsertLongSessionAsync(record)
+        await withStoreWriteGate {
+            guard !isClosed, !isStopping else { return }
+            _ = await persistRecordFn(record)
+        }
     }
 
     private func handleWSCompleted() {
@@ -733,13 +827,15 @@ actor LongRecordingSession {
     }
 
     private func emitUpdate() {
+        updateRevision &+= 1
         let countdown = (isPaused || isStopping || isClosed) ? nil : silenceTracker.warningRemainingSeconds()
         onUpdate(
             LongRecordingUpdate(
                 record: record,
                 livePartialText: livePartialText,
                 elapsedSeconds: wavWriter.durationSeconds,
-                silenceCountdownSeconds: countdown
+                silenceCountdownSeconds: countdown,
+                revision: updateRevision
             )
         )
     }
@@ -766,6 +862,12 @@ actor LongRecordingSession {
     }
 }
 
+/// Detailed result returned when combining finished long recording sessions.
+struct LongSessionCombineResult: Sendable {
+    let combined: LongRecordingRecord
+    let deletedOriginalIDs: [String]
+}
+
 /// Combines multiple finished long recording sessions in chronological order into a single
 /// session, streaming WAV PCM payloads in O(1) RAM and offsetting segment timestamps.
 enum LongSessionCombiner {
@@ -782,6 +884,20 @@ enum LongSessionCombiner {
         title: String? = nil,
         deleteOriginals: Bool = false
     ) async throws -> LongRecordingRecord {
+        try await combineDetailed(
+            store: store,
+            ids: ids,
+            title: title,
+            deleteOriginals: deleteOriginals
+        ).combined
+    }
+
+    static func combineDetailed(
+        store: MurmStore,
+        ids: [String],
+        title: String? = nil,
+        deleteOriginals: Bool = false
+    ) async throws -> LongSessionCombineResult {
         let uniqueIDs = Array(Set(ids))
         var sources: [LongRecordingRecord] = uniqueIDs.compactMap { store.getLongSession(id: $0) }
             .filter { !$0.isLive }
@@ -809,7 +925,7 @@ enum LongSessionCombiner {
         let newID = "\(idFmt.string(from: now))_combined_\(suffix)"
 
         let resolvedTitle: String = {
-            if let custom = title?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            if let custom = title.flatMap(LongRecordingRecord.normalizedTitle) {
                 return custom
             }
             let startFmt = DateFormatter()
@@ -985,11 +1101,12 @@ enum LongSessionCombiner {
             )
 
             // Commit combined session (SQLite + Markdown) and optionally delete originals atomically.
+            let deletedIDs = deleteOriginals ? sources.map(\.id) : []
             try await store.commitCombinedLongSessionAsync(
                 combined: combined,
-                deleteOriginalIDs: deleteOriginals ? sources.map(\.id) : []
+                deleteOriginalIDs: deletedIDs
             )
-            return combined
+            return LongSessionCombineResult(combined: combined, deletedOriginalIDs: deletedIDs)
         } catch {
             // Clean up any half-written combined folder; originals remain completely untouched.
             try? fm.removeItem(at: folderURL)

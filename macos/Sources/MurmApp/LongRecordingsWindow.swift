@@ -95,12 +95,19 @@ private enum SessionDetailTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct DetailFeedbackBadge: Equatable {
+    let id = UUID()
+    let sessionID: String
+    let text: String
+}
+
 @MainActor
 private final class LongRecordingsUIState: ObservableObject {
     @Published var activeTab: SessionDetailTab = .transcript
-    @Published var titleDraft: String = ""
+    @Published var editor = LongRenameEditorState()
+    @Published var renamedSidebarSessionID: String? = nil
     @Published var pendingDeleteSession: LongRecordingRecord?
-    @Published var copiedBadge: String?
+    @Published var feedbackBadge: DetailFeedbackBadge? = nil
     @Published var showCombineSheet: Bool = false
     @Published var combineSelectedIDs: Set<String> = []
     @Published var combineTitleDraft: String = ""
@@ -112,6 +119,8 @@ struct LongRecordingsView: View {
     @ObservedObject var controller: AppController
     @StateObject private var audioPlayer = LongAudioPlayer()
     @StateObject private var ui = LongRecordingsUIState()
+    @FocusState private var isInlineTitleFocused: Bool
+    @FocusState private var isRenameSheetFocused: Bool
 
     private var selectedSession: LongRecordingRecord? {
         if let id = controller.selectedLongSessionID,
@@ -135,17 +144,12 @@ struct LongRecordingsView: View {
         }
         .onAppear {
             Task { await controller.refreshLongSessions() }
-            if let s = selectedSession {
-                ui.titleDraft = s.title
-            }
         }
-        .onChange(of: controller.selectedLongSessionID) { _, newID in
-            if let id = newID, let s = controller.longSessions.first(where: { $0.id == id }) {
-                ui.titleDraft = s.title
-            }
-            if audioPlayer.playingSessionID != newID {
-                audioPlayer.stop()
-            }
+        .onChange(of: controller.selectedLongSessionID) { _, _ in
+            handleDisplayedSessionChange(selectedSession?.id)
+        }
+        .onChange(of: selectedSession?.id) { _, newID in
+            handleDisplayedSessionChange(newID)
         }
         .onDisappear {
             audioPlayer.stop()
@@ -174,6 +178,14 @@ struct LongRecordingsView: View {
         }
         .sheet(isPresented: $ui.showCombineSheet) {
             combineSessionsSheet
+        }
+        .sheet(
+            item: Binding(
+                get: { ui.editor.sheetSession },
+                set: { if $0 == nil { ui.editor.dismissSheet() } }
+            )
+        ) { _ in
+            renameSessionSheet
         }
     }
 
@@ -247,8 +259,15 @@ struct LongRecordingsView: View {
                         sidebarRow(session)
                             .tag(session.id)
                             .contextMenu {
+                                Button {
+                                    openRenameSheet(for: session)
+                                } label: {
+                                    Label("Rename…", systemImage: "pencil")
+                                }
+                                .disabled(isRenameDisabled(for: session))
+                                Divider()
                                 Button("Copy Markdown") {
-                                    copyWithFeedback(session.renderMarkdown(), badge: "Copied MD")
+                                    copyWithFeedback(session.renderMarkdown(), badge: "Copied MD", sessionID: session.id)
                                 }
                                 Button("Reveal in Finder") {
                                     revealInFinder(path: session.markdownPath)
@@ -258,6 +277,7 @@ struct LongRecordingsView: View {
                                     Button("Delete…", role: .destructive) {
                                         ui.pendingDeleteSession = session
                                     }
+                                    .disabled(controller.renamingLongSessionIDs.contains(session.id))
                                 }
                             }
                     }
@@ -288,9 +308,15 @@ struct LongRecordingsView: View {
                 Text(session.createdDate.formatted(date: .abbreviated, time: .shortened))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer(minLength: 2)
+                if ui.renamedSidebarSessionID == session.id {
+                    pillBadge("Renamed", color: .green)
+                        .fixedSize()
+                }
                 if let clean = session.cleanText, !clean.isEmpty {
                     pillBadge("Clean", color: .cyan)
+                        .fixedSize()
                 }
             }
         }
@@ -306,24 +332,125 @@ struct LongRecordingsView: View {
         let hasText = !session.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return VStack(alignment: .leading, spacing: 0) {
-            // Header
+            // Header (compact 3-row layout: Title/Editor, Metadata, Action strip)
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    TextField("Session title", text: $ui.titleDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 17, weight: .bold))
-                        .onSubmit {
-                            Task { await controller.renameLongSession(id: session.id, title: ui.titleDraft) }
+                // Row 1: Title / Inline Editor (full width)
+                HStack(spacing: 6) {
+                    if ui.editor.inlineSessionID == session.id {
+                        TextField("Session title", text: $ui.editor.inlineDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 14, weight: .semibold))
+                            .focused($isInlineTitleFocused)
+                            .frame(minWidth: 100, maxWidth: .infinity)
+                            .layoutPriority(1)
+                            .disabled(ui.editor.isSubmitting)
+                            .onSubmit {
+                                submitInlineRename(currentTitle: session.title)
+                            }
+                            .onExitCommand {
+                                cancelInlineRename()
+                            }
+
+                        Button {
+                            submitInlineRename(currentTitle: session.title)
+                        } label: {
+                            Image(systemName: "checkmark")
                         }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(LongRecordingRecord.normalizedTitle(ui.editor.inlineDraft) == nil || ui.editor.isSubmitting)
+                        .accessibilityLabel("Save title")
+                        .help("Save title")
+                        .fixedSize()
 
-                    Spacer()
+                        Button {
+                            cancelInlineRename()
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .controlSize(.small)
+                        .disabled(ui.editor.isSubmitting)
+                        .accessibilityLabel("Cancel rename")
+                        .help("Cancel rename")
+                        .fixedSize()
+                    } else {
+                        Text(session.title)
+                            .font(.system(size: 17, weight: .bold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help("Double-click to rename")
+                            .onTapGesture(count: 2) {
+                                beginInlineRename(for: session)
+                            }
 
-                    if let badge = ui.copiedBadge {
-                        Label(badge, systemImage: "checkmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.green)
+                        Button {
+                            beginInlineRename(for: session)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isRenameDisabled(for: session))
+                        .accessibilityLabel("Rename session")
+                        .help("Rename session")
+                        .fixedSize()
+
+                        Spacer(minLength: 4)
+
+                        Text(session.status.capitalized)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(statusColor(session.status))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(statusColor(session.status).opacity(0.14), in: Capsule())
+                            .fixedSize()
                     }
+                }
 
+                if ui.editor.inlineSessionID == session.id, let err = ui.editor.inlineError {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                // Row 2: Metadata
+                HStack(spacing: 6) {
+                    Label(session.createdDate.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text("·")
+                        .fixedSize()
+                    Label(
+                        isLiveSession
+                            ? TranscriptSegment.formatTimestamp(controller.activeLongElapsedS)
+                            : session.formattedDuration,
+                        systemImage: "clock"
+                    )
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+                    Text("·")
+                        .fixedSize()
+                    Text("\(session.segments.count) seg\(session.segments.count == 1 ? "" : "s")")
+                        .lineLimit(1)
+                        .fixedSize()
+                    if let llm = session.llmModel, !llm.isEmpty {
+                        Text("·")
+                            .fixedSize()
+                        Text("LLM: \(llm)")
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(-1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+                // Row 3: Action strip (dedicated horizontal budget)
+                HStack(spacing: 6) {
                     if !isLiveSession && FileManager.default.fileExists(atPath: session.audioPath) {
                         let isPlaying = audioPlayer.playingSessionID == session.id
                         Button {
@@ -335,8 +462,10 @@ struct LongRecordingsView: View {
                                     : "Play",
                                 systemImage: isPlaying ? "stop.fill" : "play.fill"
                             )
+                            .monospacedDigit()
                         }
                         .controlSize(.small)
+                        .fixedSize()
                     }
 
                     Button {
@@ -345,14 +474,16 @@ struct LongRecordingsView: View {
                         Image(systemName: "folder")
                     }
                     .controlSize(.small)
+                    .fixedSize()
                     .help("Reveal audio.wav & transcript.md in Finder")
 
                     Button {
-                        copyWithFeedback(session.renderMarkdown(), badge: "Copied Markdown")
+                        copyWithFeedback(session.renderMarkdown(), badge: "Copied Markdown", sessionID: session.id)
                     } label: {
                         Label("Copy MD", systemImage: "doc.on.doc")
                     }
                     .controlSize(.small)
+                    .fixedSize()
 
                     if !isLiveSession {
                         Button(role: .destructive) {
@@ -361,39 +492,31 @@ struct LongRecordingsView: View {
                             Image(systemName: "trash")
                         }
                         .controlSize(.small)
+                        .disabled(controller.renamingLongSessionIDs.contains(session.id))
+                        .fixedSize()
                         .help("Delete session")
                     }
-                }
 
-                HStack(spacing: 10) {
-                    Label(session.createdDate.formatted(date: .abbreviated, time: .standard), systemImage: "calendar")
-                    Text("·")
-                    Label(
-                        isLiveSession
-                            ? TranscriptSegment.formatTimestamp(controller.activeLongElapsedS)
-                            : session.formattedDuration,
-                        systemImage: "clock"
-                    )
-                    Text("·")
-                    Text("\(session.segments.count) segment\(session.segments.count == 1 ? "" : "s")")
-                    if let llm = session.llmModel, !llm.isEmpty {
-                        Text("·")
-                        Text("LLM: \(llm)")
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Text(session.status.capitalized)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(statusColor(session.status))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(statusColor(session.status).opacity(0.14), in: Capsule())
+                    Spacer(minLength: 0)
                 }
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+            .overlay(alignment: .bottomTrailing) {
+                if let badge = ui.feedbackBadge, badge.sessionID == session.id {
+                    Label(badge.text, systemImage: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.green.opacity(0.28), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 11)
+                        .allowsHitTesting(false)
+                }
+            }
 
             // Live Recording Banner
             if isLiveSession {
@@ -569,7 +692,7 @@ struct LongRecordingsView: View {
                         .truncationMode(.middle)
                     Spacer()
                     Button {
-                        copyWithFeedback(session.rawText, badge: "Copied Transcript")
+                        copyWithFeedback(session.rawText, badge: "Copied Transcript", sessionID: session.id)
                     } label: {
                         Label("Copy Transcript", systemImage: "doc.on.doc")
                     }
@@ -596,7 +719,7 @@ struct LongRecordingsView: View {
                 HStack {
                     Spacer()
                     Button {
-                        copyWithFeedback(clean, badge: "Copied Cleaned")
+                        copyWithFeedback(clean, badge: "Copied Cleaned", sessionID: session.id)
                     } label: {
                         Label("Copy Cleaned", systemImage: "doc.on.doc")
                     }
@@ -821,8 +944,7 @@ struct LongRecordingsView: View {
                             deleteOriginals: deleteOrig
                         )
                         ui.isCombining = false
-                        if let result {
-                            ui.titleDraft = result.title
+                        if result != nil {
                             ui.activeTab = .transcript
                             ui.showCombineSheet = false
                         }
@@ -834,6 +956,166 @@ struct LongRecordingsView: View {
         }
         .padding(18)
         .frame(width: 520, height: 470)
+    }
+
+    // MARK: - Rename Sheet & Actions
+
+    private var renameSessionSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Rename Session")
+                .font(.system(size: 15, weight: .bold))
+
+            TextField("Session title", text: $ui.editor.sheetDraft)
+                .textFieldStyle(.roundedBorder)
+                .focused($isRenameSheetFocused)
+                .disabled(ui.editor.isSubmitting)
+                .onSubmit {
+                    submitRenameSheet()
+                }
+                .onAppear {
+                    DispatchQueue.main.async {
+                        isRenameSheetFocused = true
+                    }
+                }
+
+            if let err = ui.editor.sheetError {
+                Text(err)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                if ui.editor.isSubmitting {
+                    ProgressView().controlSize(.small)
+                }
+                Spacer()
+                Button("Cancel") {
+                    ui.editor.dismissSheet()
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(ui.editor.isSubmitting)
+
+                Button("Save") {
+                    submitRenameSheet()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(LongRecordingRecord.normalizedTitle(ui.editor.sheetDraft) == nil || ui.editor.isSubmitting)
+            }
+        }
+        .padding(18)
+        .frame(width: 400)
+        .interactiveDismissDisabled(ui.editor.isSubmitting)
+    }
+
+    private func isSessionFinalizing(_ session: LongRecordingRecord) -> Bool {
+        controller.activeLongSessionRecord?.id == session.id && controller.isLongFinalizing
+    }
+
+    private func isRenameDisabled(for session: LongRecordingRecord) -> Bool {
+        isSessionFinalizing(session) || ui.editor.isSubmitting || controller.renamingLongSessionIDs.contains(session.id)
+    }
+
+    private func handleDisplayedSessionChange(_ newID: String?) {
+        ui.editor.handleDisplayedSessionChange(newSessionID: newID)
+        if ui.editor.inlineSessionID == nil {
+            isInlineTitleFocused = false
+        }
+        if audioPlayer.playingSessionID != newID {
+            audioPlayer.stop()
+        }
+    }
+
+    private func openRenameSheet(for session: LongRecordingRecord) {
+        guard !isRenameDisabled(for: session) else { return }
+        if ui.editor.openSheet(session: session) {
+            isInlineTitleFocused = false
+            DispatchQueue.main.async {
+                isRenameSheetFocused = true
+            }
+        }
+    }
+
+    private func submitRenameSheet() {
+        switch ui.editor.prepareSheetSubmit() {
+        case .blocked, .empty, .noOp:
+            return
+        case .proceed(let sid, let draft, let token):
+            Task {
+                let outcome = await controller.renameLongSession(id: sid, title: draft)
+                let completion = ui.editor.finishSubmit(token: token, outcome: outcome)
+                switch completion {
+                case .completedChanged(let renamedID):
+                    isRenameSheetFocused = false
+                    if renamedID == selectedSession?.id {
+                        showBadge("Renamed", for: renamedID)
+                    } else {
+                        flashRenamedSidebarSession(renamedID)
+                    }
+                case .completedUnchanged:
+                    isRenameSheetFocused = false
+                case .failed:
+                    isRenameSheetFocused = true
+                case .ignored:
+                    break
+                }
+            }
+        }
+    }
+
+    private func beginInlineRename(for session: LongRecordingRecord) {
+        guard !isRenameDisabled(for: session) else { return }
+        if ui.editor.beginInlineEdit(session: session) {
+            DispatchQueue.main.async {
+                isInlineTitleFocused = true
+            }
+        }
+    }
+
+    private func cancelInlineRename() {
+        ui.editor.cancelInlineEdit()
+        if ui.editor.inlineSessionID == nil {
+            isInlineTitleFocused = false
+        }
+    }
+
+    private func submitInlineRename(currentTitle: String) {
+        switch ui.editor.prepareInlineSubmit(currentTitle: currentTitle) {
+        case .blocked, .empty:
+            return
+        case .noOp:
+            isInlineTitleFocused = false
+            return
+        case .proceed(let sid, let draft, let token):
+            Task {
+                let outcome = await controller.renameLongSession(id: sid, title: draft)
+                let completion = ui.editor.finishSubmit(token: token, outcome: outcome)
+                switch completion {
+                case .completedChanged(let renamedID):
+                    if selectedSession?.id == renamedID || ui.editor.inlineSessionID == nil {
+                        isInlineTitleFocused = false
+                    }
+                    if renamedID == selectedSession?.id {
+                        showBadge("Renamed", for: renamedID)
+                    } else {
+                        flashRenamedSidebarSession(renamedID)
+                    }
+                case .completedUnchanged(let unchangedID):
+                    if selectedSession?.id == unchangedID || ui.editor.inlineSessionID == nil {
+                        isInlineTitleFocused = false
+                    }
+                case .failed:
+                    if ui.editor.inlineSessionID == sid && selectedSession?.id == sid {
+                        isInlineTitleFocused = true
+                    } else {
+                        isInlineTitleFocused = false
+                    }
+                case .ignored:
+                    break
+                }
+            }
+        }
     }
 
     // MARK: - Helpers
@@ -867,13 +1149,27 @@ struct LongRecordingsView: View {
         }
     }
 
-    private func copyWithFeedback(_ text: String, badge: String) {
-        controller.copyTextToClipboard(text, label: badge)
-        ui.copiedBadge = badge
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-            if ui.copiedBadge == badge {
-                ui.copiedBadge = nil
+    private func showBadge(_ text: String, for sessionID: String, duration: TimeInterval = 1.4) {
+        let badge = DetailFeedbackBadge(sessionID: sessionID, text: text)
+        ui.feedbackBadge = badge
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
+            if ui.feedbackBadge?.id == badge.id {
+                ui.feedbackBadge = nil
             }
         }
+    }
+
+    private func flashRenamedSidebarSession(_ sessionID: String) {
+        ui.renamedSidebarSessionID = sessionID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            if ui.renamedSidebarSessionID == sessionID {
+                ui.renamedSidebarSessionID = nil
+            }
+        }
+    }
+
+    private func copyWithFeedback(_ text: String, badge: String, sessionID: String) {
+        controller.copyTextToClipboard(text, label: badge)
+        showBadge(badge, for: sessionID)
     }
 }

@@ -9,6 +9,7 @@ final class MurmStore: @unchecked Sendable {
     private var db: OpaquePointer?
     private var policy: RecordingPolicy
     private let freeBytes: @Sendable (URL) -> Int64?
+    var onBeforeLongSessionCommitForTesting: (@Sendable () throws -> Void)?
     private static let appVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
         + "+" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "local")
 
@@ -720,16 +721,51 @@ final class MurmStore: @unchecked Sendable {
     }
 
     private func upsertLongSessionTransactionalLocked(_ db: OpaquePointer, record: LongRecordingRecord) throws {
+        // Snapshot pre-existing transcript.md BEFORE opening the SQLite transaction so we can
+        // roll back the file on disk if the post-write hook or COMMIT fails.
+        let mdURL = URL(fileURLWithPath: record.markdownPath)
+        let hadExistingMarkdown = FileManager.default.fileExists(atPath: mdURL.path)
+        let previousMarkdownBytes: Data? = hadExistingMarkdown ? try Data(contentsOf: mdURL) : nil
+
         guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION", nil, nil, nil) == SQLITE_OK else {
             throw sqliteErrorLocked(db, context: "begin upsert transaction")
         }
+        var didWriteMarkdown = false
         do {
-            try upsertLongSessionLocked(db, record: record)
+            try upsertLongSessionSQLOnlyLocked(db, record: record)
+            try writeLongSessionMarkdownLocked(record)
+            didWriteMarkdown = true
+            if let hook = onBeforeLongSessionCommitForTesting {
+                try hook()
+            }
             guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
                 throw sqliteErrorLocked(db, context: "commit upsert transaction")
             }
         } catch {
             sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            if didWriteMarkdown {
+                do {
+                    if let prev = previousMarkdownBytes, hadExistingMarkdown {
+                        try prev.write(to: mdURL, options: .atomic)
+                    } else {
+                        try FileManager.default.removeItem(at: mdURL)
+                    }
+                } catch let recoveryError {
+                    NSLog(
+                        "Murm: failed to restore markdown for %@ after rollback: %@",
+                        record.id,
+                        recoveryError.localizedDescription
+                    )
+                    throw NSError(
+                        domain: "MurmStore",
+                        code: 19,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Persist failed (\(error.localizedDescription)); markdown rollback also failed (\(recoveryError.localizedDescription)).",
+                            NSUnderlyingErrorKey: error,
+                        ]
+                    )
+                }
+            }
             throw error
         }
     }
@@ -814,16 +850,30 @@ final class MurmStore: @unchecked Sendable {
         }
     }
 
-    func renameLongSessionAsync(id: String, title: String) async -> LongRecordingRecord? {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return await withCheckedContinuation { cont in
+    func renameLongSessionAsync(id: String, title: String, allowLive: Bool = false) async -> LongRecordingRecord? {
+        await withCheckedContinuation { cont in
             queue.async { [weak self] in
                 guard let self, let db = self.db, var record = self.getLongSessionLocked(db, id: id) else {
                     cont.resume(returning: nil)
                     return
                 }
-                record.title = trimmed
+                if !allowLive && record.isLive {
+                    cont.resume(returning: nil)
+                    return
+                }
+                if title == record.title {
+                    cont.resume(returning: record)
+                    return
+                }
+                guard let normalized = LongRecordingRecord.normalizedTitle(title) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                if normalized == record.title {
+                    cont.resume(returning: record)
+                    return
+                }
+                record.title = normalized
                 record.updatedAt = Date().timeIntervalSince1970
                 do {
                     try self.upsertLongSessionTransactionalLocked(db, record: record)
@@ -904,6 +954,11 @@ final class MurmStore: @unchecked Sendable {
     }
 
     private func upsertLongSessionLocked(_ db: OpaquePointer, record: LongRecordingRecord) throws {
+        try upsertLongSessionSQLOnlyLocked(db, record: record)
+        try writeLongSessionMarkdownLocked(record)
+    }
+
+    private func upsertLongSessionSQLOnlyLocked(_ db: OpaquePointer, record: LongRecordingRecord) throws {
         let segJSON: String = {
             if let data = try? JSONEncoder().encode(record.segments),
                let str = String(data: data, encoding: .utf8)
@@ -961,8 +1016,6 @@ final class MurmStore: @unchecked Sendable {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw sqliteErrorLocked(db, context: "upsert long_sessions")
         }
-
-        try writeLongSessionMarkdownLocked(record)
     }
 
     private func writeLongSessionMarkdownLocked(_ record: LongRecordingRecord) throws {

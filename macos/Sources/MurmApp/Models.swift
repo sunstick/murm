@@ -203,18 +203,54 @@ struct LongRecordingRecord: Identifiable, Equatable, Sendable {
         status == "recording" || status == "paused"
     }
 
+    /// Strips unsupported Unicode control scalars (NUL, ESC, DEL, C0/C1) and normalizes
+    /// all whitespace/newline scalars to single spaces, trimming leading/trailing spaces.
+    /// Preserves Unicode text, CJK, accents, emoji, ZWJ (`U+200D`), and variation selectors.
+    static func sanitizeTitleScalars(_ raw: String) -> String {
+        var cleaned = String.UnicodeScalarView()
+        cleaned.reserveCapacity(raw.unicodeScalars.count)
+        let space: Unicode.Scalar = " "
+        var lastWasSpace = true
+        for scalar in raw.unicodeScalars {
+            if scalar.properties.isWhitespace || CharacterSet.newlines.contains(scalar) {
+                if !lastWasSpace {
+                    cleaned.append(space)
+                    lastWasSpace = true
+                }
+            } else if scalar.properties.generalCategory == .control {
+                continue
+            } else {
+                cleaned.append(scalar)
+                lastWasSpace = false
+            }
+        }
+        if lastWasSpace, !cleaned.isEmpty {
+            cleaned.removeLast()
+        }
+        return String(cleaned)
+    }
+
+    /// Returns a non-empty sanitized single-line title, or `nil` if empty after sanitization.
+    static func normalizedTitle(_ raw: String) -> String? {
+        let sanitized = sanitizeTitleScalars(raw)
+        return sanitized.isEmpty ? nil : sanitized
+    }
+
     func renderMarkdown() -> String {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let createdStr = df.string(from: createdDate)
         let audioFile = URL(fileURLWithPath: audioPath).lastPathComponent
-        let safeTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
+        let sanitizedTitle = Self.sanitizeTitleScalars(title)
+        let safeYAMLTitle = sanitizedTitle
+            .replacingOccurrences(of: "\\", with: "\\\\", options: .literal)
+            .replacingOccurrences(of: "\"", with: "\\\"", options: .literal)
 
         var lines: [String] = [
             "---",
             "id: \(id)",
-            "title: \"\(safeTitle)\"",
+            "title: \"\(safeYAMLTitle)\"",
             "created_at: \(createdStr)",
             "duration: \(formattedDuration)",
             "status: \(status)",
@@ -228,7 +264,7 @@ struct LongRecordingRecord: Identifiable, Equatable, Sendable {
         }
         lines.append("---")
         lines.append("")
-        lines.append("# \(title)")
+        lines.append("# \(sanitizedTitle)")
         lines.append("")
 
         if let cleaned = cleanText?.trimmingCharacters(in: .whitespacesAndNewlines), !cleaned.isEmpty {

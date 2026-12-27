@@ -405,8 +405,8 @@ final class NativeEngine: @unchecked Sendable {
         ids: [String],
         title: String? = nil,
         deleteOriginals: Bool = false
-    ) async throws -> LongRecordingRecord {
-        try await LongSessionCombiner.combine(
+    ) async throws -> LongSessionCombineResult {
+        try await LongSessionCombiner.combineDetailed(
             store: store,
             ids: ids,
             title: title,
