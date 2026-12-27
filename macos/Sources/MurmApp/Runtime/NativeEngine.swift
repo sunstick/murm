@@ -847,7 +847,7 @@ actor NativeDictationSession {
             } else if effectiveMode == "raw" {
                 await pipeline?.cancel()
                 pipelineCleanedUp = true
-                preSnippetText = Prompts.deterministicCleanup(rawText)
+                preSnippetText = Prompts.deterministicCleanup(rawText, knownTerms: llmTerms)
             } else if effectiveMode == "command" {
                 await pipeline?.cancel()
                 pipelineCleanedUp = true

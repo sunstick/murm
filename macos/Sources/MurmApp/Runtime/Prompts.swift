@@ -306,7 +306,72 @@ enum Prompts {
         return !trimmed.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
     }
 
-    static func deterministicCleanup(_ text: String) -> String {
+    private static let spacedCapsRegex = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9])([A-Z](?:[ \t]+[A-Z])+)(?![A-Za-z0-9])"#
+    )
+
+    private static let knownSpacedAcronyms: Set<String> = [
+        // 2-letter
+        "AI", "AR", "AX", "CD", "CI", "DB", "DL", "EU", "HR", "ID", "IO", "IP",
+        "JS", "ML", "MR", "OK", "OS", "PC", "PM", "PR", "QA", "QC", "RL", "TS",
+        "TV", "UI", "UK", "US", "UX", "VM", "VP", "VR", "XR",
+        // 3-letter
+        "API", "ARM", "ASR", "AWS", "BLE", "CDN", "CEO", "CER", "CFO", "CLI",
+        "CNN", "COO", "CPU", "CSS", "CSV", "CTO", "DAG", "DMG", "DMV", "DNS",
+        "DOM", "DPO", "ETA", "FAQ", "FPS", "FTP", "FYI", "GAN", "GCP", "GIF",
+        "GPS", "GPU", "GUI", "HUD", "IDE", "IRS", "JPG", "JSX", "JWT", "KPI",
+        "LLC", "LLM", "MCP", "MER", "MFA", "MLX", "MVP", "NFC", "NLP", "NPM",
+        "NPU", "OCR", "OKR", "PCM", "PDF", "PID", "PIP", "PNG", "POC", "POP",
+        "PPO", "PRD", "PTY", "QPS", "RAG", "RAM", "RAW", "RFC", "RNN", "ROI",
+        "ROM", "RPC", "SDK", "SFT", "SLA", "SLO", "SQL", "SSE", "SSH", "SSL",
+        "SSN", "SSO", "SVG", "TBD", "TCP", "TLS", "TPS", "TSX", "TTS", "TTY",
+        "TUI", "UDP", "URI", "URL", "USB", "UTF", "VAD", "VAE", "VPN", "WAV",
+        "WER", "XML", "XSS",
+        // 4–5+ letter
+        "ASCII", "CORS", "CRUD", "CSRF", "CUDA", "FIFO", "GGUF", "GRPC", "HTML",
+        "HTTP", "HTTPS", "IMAP", "JSON", "LDAP", "LIFO", "MIME", "MQTT", "NVME",
+        "OAUTH", "POSIX", "RBAC", "SAML", "SMTP", "TOML", "ULID", "UUID", "VRAM",
+        "WASM", "YAML",
+    ]
+
+    private static func uppercaseAcronym(from rawEntry: String) -> String? {
+        var term = rawEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+        if term.hasSuffix(")"), let open = term.lastIndex(of: "(") {
+            let prefix = term[..<open].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty {
+                term = prefix
+            }
+        }
+        guard term.count >= 2,
+              term.allSatisfy({ $0.isASCII && $0.isUppercase && $0.isLetter })
+        else { return nil }
+        return term
+    }
+
+    private static func canonicalizeSpacedAcronyms(_ text: String, knownTerms: [String]) -> String {
+        var allowed = knownSpacedAcronyms
+        for entry in knownTerms {
+            if let acronym = uppercaseAcronym(from: entry) {
+                allowed.insert(acronym)
+            }
+        }
+
+        let ns = text as NSString
+        let matches = spacedCapsRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+
+        let result = NSMutableString(string: text)
+        for match in matches.reversed() {
+            let run = ns.substring(with: match.range(at: 1))
+            let joined = String(run.filter { $0 != " " && $0 != "\t" })
+            if allowed.contains(joined) {
+                result.replaceCharacters(in: match.range(at: 1), with: joined)
+            }
+        }
+        return result as String
+    }
+
+    static func deterministicCleanup(_ text: String, knownTerms: [String] = []) -> String {
         var out = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if out.hasPrefix("常用词：") || out.hasPrefix("常用词:") {
             return ""
@@ -329,8 +394,7 @@ enum Prompts {
         ).trimmingCharacters(in: .whitespacesAndNewlines)
 
         out = regexReplace(out, pattern: #"[ \t]{2,}"#, replacement: " ")
-        out = regexReplace(out, pattern: #"\b([A-Z])\s+([A-Z])\s+([A-Z])\b"#, replacement: "$1$2$3")
-        out = regexReplace(out, pattern: #"\b([A-Z])\s+([A-Z])\b"#, replacement: "$1$2")
+        out = canonicalizeSpacedAcronyms(out, knownTerms: knownTerms)
         return out
     }
 

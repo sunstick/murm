@@ -464,10 +464,10 @@ actor NativeLLMService {
             maxTokens: maxTokens ?? config.llmMaxTokens
         )
 
-        var cleaned = Prompts.deterministicCleanup(res.content)
+        var cleaned = Prompts.deterministicCleanup(res.content, knownTerms: terms)
         // Never swallow a non-empty spoken utterance if the LLM outputs empty/placeholder text
         if cleaned.isEmpty {
-            let fallback = Prompts.deterministicCleanup(rawText)
+            let fallback = Prompts.deterministicCleanup(rawText, knownTerms: terms)
             if !fallback.isEmpty && !Prompts.isNoiseOrHotwordEcho(fallback) {
                 cleaned = fallback
             }
@@ -506,7 +506,7 @@ actor NativeLLMService {
             messages: msgs,
             maxTokens: maxTokens ?? max(config.llmMaxTokens, 512)
         )
-        let cleaned = Prompts.deterministicCleanup(res.content)
+        let cleaned = Prompts.deterministicCleanup(res.content, knownTerms: terms)
         return LLMCleanupResult(
             cleanText: cleaned,
             totalMS: res.totalMS,

@@ -237,6 +237,20 @@ enum RuntimeChecks {
         let snippets = [SnippetEntry(trigger: "我的邮箱", expansion: "test@example.com")]
         precondition(Prompts.applySnippets("我的邮箱。", snippets: snippets) == "test@example.com")
         precondition(Prompts.applySnippets("请发到我的邮箱谢谢", snippets: snippets) == "请发到test@example.com谢谢")
+
+        // Deterministic cleanup: ASCII-aware full-run spaced-acronym canonicalization.
+        precondition(Prompts.deterministicCleanup("我发现这个版本的A S R模型") == "我发现这个版本的ASR模型")
+        precondition(Prompts.deterministicCleanup("A S R的准确率") == "ASR的准确率")
+        precondition(Prompts.deterministicCleanup("帮我看下P R吧") == "帮我看下PR吧")
+        precondition(Prompts.deterministicCleanup("用 H T T P S 和 J S O N 传 G G U F") == "用 HTTPS 和 JSON 传 GGUF")
+        precondition(Prompts.deterministicCleanup("A   S   R") == "ASR")
+        precondition(Prompts.deterministicCleanup("“Vimo”是“V E N M O”。") == "“Vimo”是“V E N M O”。")
+        precondition(Prompts.deterministicCleanup("我发现现在这个版本的A A S R模型") == "我发现现在这个版本的A A S R模型")
+        precondition(Prompts.deterministicCleanup("重复 A A 和 X X 保留") == "重复 A A 和 X X 保留")
+        precondition(Prompts.deterministicCleanup("A\nS\nR") == "A\nS\nR")
+        precondition(Prompts.deterministicCleanup("我的 S G L 服务", knownTerms: ["SGL (sglang)"]) == "我的 SGL 服务")
+        precondition(Prompts.deterministicCleanup("“V E N M O”", knownTerms: ["Venmo (支付)"]) == "“V E N M O”")
+        precondition(Prompts.deterministicCleanup("U S B-C 和 Q A/Q C") == "USB-C 和 QA/QC")
         let first = "今天有三件事要做。第一，测一下 0.6B 和 1.7B 模型。"
         let pipeline = ClausePipeline(cleanupFn: {
             LLMCleanupResult(cleanText: $0, totalMS: 10, ttftMS: 1, tps: 40,
