@@ -50,46 +50,79 @@ enum ContextAndPaste {
     }
 
     static func frontmostWindowTitle() -> String {
-        guard accessibilityAuthorized(prompt: false),
-              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        else {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
             return ""
+        }
+        return windowTitle(for: pid).title
+    }
+
+    /// PID-bound Accessibility window title query using a per-element messaging timeout.
+    static func windowTitle(for pid: pid_t, timeoutSeconds: Float = 0.35) -> (title: String, timedOut: Bool) {
+        guard accessibilityAuthorized(prompt: false) else {
+            return ("", false)
         }
         let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, timeoutSeconds)
+
         var winRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-              let winObj = winRef
-        else {
-            return ""
+        let winErr = AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winRef)
+        if winErr == .cannotComplete {
+            return ("", true)
         }
+        guard winErr == .success, let winObj = winRef else {
+            return ("", false)
+        }
+
         let winElem = winObj as! AXUIElement
+        AXUIElementSetMessagingTimeout(winElem, timeoutSeconds)
+
         var titleRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(winElem, kAXTitleAttribute as CFString, &titleRef) == .success,
-              let title = titleRef as? String
-        else {
-            return ""
+        let titleErr = AXUIElementCopyAttributeValue(winElem, kAXTitleAttribute as CFString, &titleRef)
+        if titleErr == .cannotComplete {
+            return ("", true)
+        }
+        guard titleErr == .success, let title = titleRef as? String else {
+            return ("", false)
         }
         let cleaned = title
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
             .joined(separator: " ")
-        return String(cleaned.prefix(96))
+        return (String(cleaned.prefix(96)), false)
+    }
+
+    /// Lightweight one-line active app + window context for Stage-2 LLM disambiguation.
+    static func contextSummary(
+        appName: String,
+        pid: pid_t?,
+        timeoutSeconds: Float = 0.35
+    ) -> (summary: String, timedOut: Bool) {
+        let app = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var win = ""
+        var timedOut = false
+        if let pid {
+            let res = windowTitle(for: pid, timeoutSeconds: timeoutSeconds)
+            win = res.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            timedOut = res.timedOut
+        }
+        if !app.isEmpty && !win.isEmpty {
+            return ("App: \(app) | Window: \(win)", timedOut)
+        }
+        if !app.isEmpty {
+            return ("App: \(app)", timedOut)
+        }
+        if !win.isEmpty {
+            return ("Window: \(win)", timedOut)
+        }
+        return ("", timedOut)
     }
 
     /// Lightweight one-line active app + window context for Stage-2 LLM disambiguation.
     static func frontmostContextSummary() -> String {
-        let app = frontmostAppName().trimmingCharacters(in: .whitespacesAndNewlines)
-        let win = frontmostWindowTitle().trimmingCharacters(in: .whitespacesAndNewlines)
-        if !app.isEmpty && !win.isEmpty {
-            return "App: \(app) | Window: \(win)"
-        }
-        if !app.isEmpty {
-            return "App: \(app)"
-        }
-        if !win.isEmpty {
-            return "Window: \(win)"
-        }
-        return ""
+        contextSummary(
+            appName: frontmostAppName(),
+            pid: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        ).summary
     }
 
     static func resolveStyle(choice: StyleOption, bundleID: String) -> String {
@@ -139,6 +172,58 @@ enum ContextAndPaste {
     }
 
     // MARK: - Selected Text Reader (for Voice Command Mode)
+
+    /// PID-bound Accessibility selected-text query using per-element messaging timeouts
+    /// (never sets a timeout on `AXUIElementCreateSystemWide()`).
+    static func readSelectedTextViaAX(for pid: pid_t, timeoutSeconds: Float = 0.35) -> AXSelectionResult {
+        guard accessibilityAuthorized(prompt: false) else {
+            return .unavailable
+        }
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, timeoutSeconds)
+
+        var focusedRef: CFTypeRef?
+        let focusedErr = AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &focusedRef)
+        if focusedErr == .cannotComplete {
+            return .timedOut
+        }
+        guard focusedErr == .success, let focused = focusedRef else {
+            return .unavailable
+        }
+
+        let elem = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(elem, timeoutSeconds)
+
+        var selectedRef: CFTypeRef?
+        let selErr = AXUIElementCopyAttributeValue(elem, kAXSelectedTextAttribute as CFString, &selectedRef)
+        if selErr == .cannotComplete {
+            return .timedOut
+        }
+        if selErr == .noValue {
+            return .empty
+        }
+        guard selErr == .success else {
+            return .unavailable
+        }
+        guard let str = selectedRef as? String,
+              !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return .empty
+        }
+        return .text(str)
+    }
+
+    /// Reads the clipboard text on `@MainActor` only if `changeCount` matches what was captured
+    /// at hotkey press both before and after reading, and the calling task has not been cancelled.
+    @MainActor
+    static func readClipboardIfUnchanged(expectedChangeCount: Int) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        let pb = NSPasteboard.general
+        guard pb.changeCount == expectedChangeCount else { return nil }
+        let value = pb.string(forType: .string)
+        guard !Task.isCancelled, pb.changeCount == expectedChangeCount else { return nil }
+        return value
+    }
 
     static func readSelectedText() -> String {
         // 1. Try direct Accessibility selected text (zero clipboard side-effects)

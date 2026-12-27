@@ -204,100 +204,163 @@ final class NativeEngine: @unchecked Sendable {
         context: String,
         pcmStream: AsyncStream<Data>,
         onPreview: @escaping @Sendable (_ text: String, _ pipelinedClauses: Int) -> Void,
-        onStatus: (@Sendable (RuntimeStatusSource, String) -> Void)? = nil
+        onStatus: (@Sendable (RuntimeStatusSource, String) -> Void)? = nil,
+        fallbackMode: String? = nil,
+        contextBox: DeferredContextBox? = nil,
+        startupTelemetry: DictationStartupTelemetry? = nil,
+        coldLLMGate: ColdLLMGate? = nil
     ) async throws -> NativeDictationSession {
         try Task.checkCancellation()
 
-        let dictRows = await store.listTermsAsync()
-        let asrTerms = dictRows.map(\.term)
-        let llmTerms = Prompts.formatGlossaryEntries(dictRows)
-        let hotwordPrompt = Prompts.buildASRHotwordPrompt(
-            terms: asrTerms,
-            modelRepo: config.asrModelRepo
-        )
-        let normStyle = Prompts.normalizeStyle(style)
+        let prewarmHandle = CancellablePrewarmHandle()
 
-        // Pre-warm Stage-2 LLM in parallel during speech if Clean or Command mode.
-        // Scoped under `.llm` so ASR completion never wipes an active LLM download message.
-        if mode != "raw", !(await llm.isRunning) {
-            let llmService = llm
-            let warmTerms = llmTerms
-            Task.detached(priority: .userInitiated) {
-                try? await llmService.ensureStarted(
-                    warmTerms: warmTerms,
-                    onStatus: { msg in onStatus?(.llm, msg) }
-                )
-                onStatus?(.llm, "")
-            }
-        }
-
-        // Hold an active ASR session count across handshake + recording + commit so the
-        // idle watchdog can never unload `qwen3_asr_server` mid-dictation.
-        await asr.beginSession()
-        var ws: URLSessionWebSocketTask?
-        var sessionID = ""
-        do {
-            (ws, sessionID) = try await asr.openRealtime(
-                finalPrompt: hotwordPrompt,
-                language: nil,
-                onStatus: { msg in onStatus?(.asr, msg) }
+        return try await withTaskCancellationHandler {
+            let dictRows = await store.listTermsAsync()
+            let asrTerms = dictRows.map(\.term)
+            let llmTerms = Prompts.formatGlossaryEntries(dictRows)
+            let hotwordPrompt = Prompts.buildASRHotwordPrompt(
+                terms: asrTerms,
+                modelRepo: config.asrModelRepo
             )
-            onStatus?(.asr, "")
-        } catch {
-            onStatus?(.asr, "")
-            if Task.isCancelled || error is CancellationError {
+            let normStyle = Prompts.normalizeStyle(style)
+
+            // Pre-warm Stage-2 LLM in parallel during speech only when mode (or command fallback) needs LLM.
+            // Created before `await asr.openRealtime(...)` and tracked via `CancellablePrewarmHandle` so
+            // cancel/error immediately stops any pending cold launch (even while ASR handshake is blocked).
+            let shouldPrewarmLLM = ColdLLMGate.modeNeedsLLM(mode)
+                || (fallbackMode.map(ColdLLMGate.modeNeedsLLM) ?? false)
+            if shouldPrewarmLLM, !(await llm.isRunning) {
+                let llmService = llm
+                let warmTerms = llmTerms
+                let gate = coldLLMGate
+                let ctxBox = contextBox
+                let initialMode = mode
+                let fbMode = fallbackMode
+                let task = Task.detached(priority: .userInitiated) {
+                    if let gate {
+                        let allowed = await gate.waitUntilColdLLMAllowed()
+                        guard allowed, !Task.isCancelled, !gate.isCancelled else { return }
+                    }
+                    guard !Task.isCancelled, !(gate?.isCancelled ?? false) else { return }
+                    if initialMode == "command", let ctxBox {
+                        let snap = await ctxBox.resolve(timeoutSeconds: 0.5)
+                        guard !Task.isCancelled, !(gate?.isCancelled ?? false) else { return }
+                        let resolvedMode = snap.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? (fbMode ?? "clean")
+                            : "command"
+                        guard ColdLLMGate.modeNeedsLLM(resolvedMode),
+                              !Task.isCancelled,
+                              !(gate?.isCancelled ?? false)
+                        else { return }
+                    }
+                    try? await llmService.ensureStarted(
+                        warmTerms: warmTerms,
+                        onStatus: { msg in onStatus?(.llm, msg) },
+                        coldStartGate: gate
+                    )
+                    onStatus?(.llm, "")
+                }
+                if prewarmHandle.attach(task) {
+                    task.cancel()
+                }
+            }
+
+            // Hold an active ASR session count across handshake + recording + commit so the
+            // idle watchdog can never unload `qwen3_asr_server` mid-dictation.
+            await asr.beginSession()
+            var ws: URLSessionWebSocketTask?
+            var sessionID = ""
+            do {
+                (ws, sessionID) = try await asr.openRealtime(
+                    finalPrompt: hotwordPrompt,
+                    language: nil,
+                    onStatus: { msg in onStatus?(.asr, msg) }
+                )
+                onStatus?(.asr, "")
+            } catch {
+                onStatus?(.asr, "")
+                if Task.isCancelled || error is CancellationError {
+                    prewarmHandle.cancel()
+                    await asr.endSession()
+                    throw CancellationError()
+                }
+                // Keep draining the mic even when the preview server fails. On release,
+                // try a full decode and preserve the WAV if that also fails.
+                onStatus?(.asr, "Preview unavailable · will transcribe on release")
+            }
+
+            if Task.isCancelled {
+                prewarmHandle.cancel()
+                ws?.cancel(with: .normalClosure, reason: nil)
                 await asr.endSession()
                 throw CancellationError()
             }
-            // Keep draining the mic even when the preview server fails. On release,
-            // try a full decode and preserve the WAV if that also fails.
-            onStatus?(.asr, "Preview unavailable · will transcribe on release")
-        }
 
-        if Task.isCancelled {
-            ws?.cancel(with: .normalClosure, reason: nil)
-            await asr.endSession()
-            throw CancellationError()
-        }
+            let pipeline: ClausePipeline?
+            if mode == "clean" && useClausePipeline {
+                let llmService = llm
+                let termsCopy = llmTerms
+                let styleCopy = normStyle
+                let fallbackCtx = context
+                let ctxBox = contextBox
+                let gate = coldLLMGate
+                pipeline = ClausePipeline(
+                    cleanupFn: { clause in
+                        if let gate, !(await llmService.isRunning) {
+                            let allowed = await gate.waitUntilColdLLMAllowed()
+                            guard allowed else { throw CancellationError() }
+                        }
+                        guard !Task.isCancelled, !(gate?.isCancelled ?? false) else {
+                            throw CancellationError()
+                        }
+                        let resolvedCtx: String
+                        if let ctxBox {
+                            resolvedCtx = await ctxBox.resolve(timeoutSeconds: 0.5).contextSummary
+                        } else {
+                            resolvedCtx = fallbackCtx
+                        }
+                        guard !Task.isCancelled, !(gate?.isCancelled ?? false) else {
+                            throw CancellationError()
+                        }
+                        return try await llmService.cleanup(
+                            rawText: clause,
+                            terms: termsCopy,
+                            style: styleCopy,
+                            context: resolvedCtx,
+                            coldStartGate: gate
+                        )
+                    }
+                )
+            } else {
+                pipeline = nil
+            }
 
-        let pipeline: ClausePipeline?
-        if mode == "clean" && useClausePipeline {
-            let llmService = llm
-            let termsCopy = llmTerms
-            let styleCopy = normStyle
-            let ctxCopy = context
-            pipeline = ClausePipeline(
-                cleanupFn: { clause in
-                    try await llmService.cleanup(
-                        rawText: clause,
-                        terms: termsCopy,
-                        style: styleCopy,
-                        context: ctxCopy
-                    )
-                }
+            let session = NativeDictationSession(
+                config: config,
+                store: store,
+                asr: asr,
+                llm: llm,
+                ws: ws,
+                asrSessionID: sessionID,
+                mode: mode,
+                fallbackMode: fallbackMode,
+                style: normStyle,
+                selectedText: selectedText,
+                context: context,
+                contextBox: contextBox,
+                startupTelemetry: startupTelemetry,
+                coldLLMGate: coldLLMGate,
+                prewarmHandle: prewarmHandle,
+                hotwordPrompt: hotwordPrompt,
+                llmTerms: llmTerms,
+                pipeline: pipeline,
+                onPreview: onPreview
             )
-        } else {
-            pipeline = nil
+            await session.start(pcmStream: pcmStream)
+            return session
+        } onCancel: {
+            prewarmHandle.cancel()
         }
-
-        let session = NativeDictationSession(
-            config: config,
-            store: store,
-            asr: asr,
-            llm: llm,
-            ws: ws,
-            asrSessionID: sessionID,
-            mode: mode,
-            style: normStyle,
-            selectedText: selectedText,
-            context: context,
-            hotwordPrompt: hotwordPrompt,
-            llmTerms: llmTerms,
-            pipeline: pipeline,
-            onPreview: onPreview
-        )
-        await session.start(pcmStream: pcmStream)
-        return session
     }
 
     // MARK: - Long Recording Sessions & Post-Processing
@@ -492,9 +555,14 @@ actor NativeDictationSession {
     private let asrSessionID: String
 
     private let mode: String
+    private let fallbackMode: String?
     private let style: String
     private let selectedText: String
     private let context: String
+    private let contextBox: DeferredContextBox?
+    private let startupTelemetry: DictationStartupTelemetry?
+    private let coldLLMGate: ColdLLMGate?
+    private let prewarmHandle: CancellablePrewarmHandle?
     private let hotwordPrompt: String
     private let llmTerms: [String]
     private let pipeline: ClausePipeline?
@@ -517,9 +585,14 @@ actor NativeDictationSession {
         ws: URLSessionWebSocketTask?,
         asrSessionID: String,
         mode: String,
+        fallbackMode: String? = nil,
         style: String,
         selectedText: String,
         context: String,
+        contextBox: DeferredContextBox? = nil,
+        startupTelemetry: DictationStartupTelemetry? = nil,
+        coldLLMGate: ColdLLMGate? = nil,
+        prewarmHandle: CancellablePrewarmHandle? = nil,
         hotwordPrompt: String,
         llmTerms: [String],
         pipeline: ClausePipeline?,
@@ -533,9 +606,14 @@ actor NativeDictationSession {
         self.wsSkipped = ws == nil
         self.asrSessionID = asrSessionID
         self.mode = mode
+        self.fallbackMode = fallbackMode
         self.style = style
         self.selectedText = selectedText
         self.context = context
+        self.contextBox = contextBox
+        self.startupTelemetry = startupTelemetry
+        self.coldLLMGate = coldLLMGate
+        self.prewarmHandle = prewarmHandle
         self.hotwordPrompt = hotwordPrompt
         self.llmTerms = llmTerms
         self.pipeline = pipeline
@@ -620,8 +698,10 @@ actor NativeDictationSession {
 
     /// Drains the finished `pcmStream`, transcribes the complete WAV audio, runs Stage-2 cleanup,
     /// and unconditionally tears down WebSocket, pipeline, and ASR active-session tracking on exit.
-    func commit() async throws -> DictationResult {
+    func commit(startupTelemetry: DictationStartupTelemetry? = nil) async throws -> DictationResult {
         isCommitting = true
+        // Always cancel any pending LLM prewarm on exit (success, short-audio abort, error, or cancel).
+        defer { prewarmHandle?.cancel() }
 
         // Drain all remaining buffered PCM chunks (including trailing tail) in exact FIFO order.
         let pump = pcmPumpTask
@@ -640,6 +720,7 @@ actor NativeDictationSession {
         var pipelineCleanedUp = false
 
         if pcmBuffer.count < 1600 {
+            prewarmHandle?.cancel()
             await pipeline?.cancel()
             pipelineCleanedUp = true
             ws?.cancel(with: .normalClosure, reason: nil)
@@ -647,6 +728,38 @@ actor NativeDictationSession {
             await endASRSessionOnce()
             return DictationResult(historyID: 0, rawText: "", cleanText: "", durationS: durationS, releaseE2EMS: 0)
         }
+
+        // Resolve single cached context snapshot once across ClausePipeline, commit(), and history.
+        // `raw` mode uses non-blocking `peek()`; `clean`/`command` resolve with bounded 500ms timeout.
+        var effectiveMode = mode
+        var effectiveContext = context
+        var effectiveSelectedText = selectedText
+        var resolvedAXMS: Double? = nil
+        var resolvedAXTimedOut = false
+
+        if let contextBox {
+            if mode == "raw" {
+                if let snap = contextBox.peek() {
+                    effectiveContext = snap.contextSummary
+                    effectiveSelectedText = snap.selectedText
+                    resolvedAXMS = snap.axContextMS
+                    resolvedAXTimedOut = snap.axTimedOut
+                }
+            } else {
+                let snap = await contextBox.resolve(timeoutSeconds: 0.5)
+                effectiveContext = snap.contextSummary
+                effectiveSelectedText = snap.selectedText
+                resolvedAXMS = snap.axContextMS
+                resolvedAXTimedOut = snap.axTimedOut
+            }
+        }
+        if effectiveMode == "command" && effectiveSelectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            effectiveMode = fallbackMode ?? "clean"
+        }
+        if effectiveMode == "raw" {
+            prewarmHandle?.cancel()
+        }
+
         let shortFullDecode = wsSkipped
             || (config.asrShortUtteranceFullDecodeS > 0 && durationS <= config.asrShortUtteranceFullDecodeS)
         let wavBytes = NativeASRSupervisor.pcm16ToWAV(
@@ -657,11 +770,34 @@ actor NativeDictationSession {
         var rawText = ""
         var stage = "asr"
         var timings: [String: Any] = ["asr_full_decode": shortFullDecode]
-        let llmModelLabel: String? = (mode == "raw") ? nil : await llm.displayModelName
+        let telemetrySnapshot: DictationStartupTelemetry? = {
+            guard var tel = startupTelemetry ?? self.startupTelemetry else { return nil }
+            if let resolvedAXMS {
+                tel.axContextMS = resolvedAXMS
+            }
+            if resolvedAXTimedOut {
+                tel.axTimedOut = true
+            }
+            return tel
+        }()
+        if let telemetrySnapshot {
+            for (k, v) in telemetrySnapshot.toTimingsDict() {
+                timings[k] = v
+            }
+        } else if resolvedAXMS != nil || resolvedAXTimedOut {
+            if let resolvedAXMS {
+                timings["ax_context_ms"] = (resolvedAXMS * 10.0).rounded() / 10.0
+            }
+            if resolvedAXTimedOut {
+                timings["ax_timed_out"] = true
+            }
+        }
+
+        let llmModelLabel: String? = (effectiveMode == "raw") ? nil : await llm.displayModelName
         func persist(_ cleanText: String, preSnippetText: String?, failureStage: String? = nil) -> Int {
-            let modeLabel = (mode == "clean" && style != "default") ? "\(mode):\(style)" : mode
+            let modeLabel = (effectiveMode == "clean" && style != "default") ? "\(effectiveMode):\(style)" : effectiveMode
             return store.recordHistory(
-                source: mode == "command" ? "stream:cmd" : "stream",
+                source: effectiveMode == "command" ? "stream:cmd" : "stream",
                 mode: modeLabel,
                 durationS: durationS,
                 rawText: rawText,
@@ -669,11 +805,12 @@ actor NativeDictationSession {
                 timings: timings,
                 asrModel: config.asrModelRepo,
                 llmModel: llmModelLabel,
-                context: context,
+                context: effectiveContext,
                 style: style,
                 dictionary: llmTerms,
                 wav: wavBytes,
-                preSnippetText: preSnippetText, failureStage: failureStage
+                preSnippetText: preSnippetText,
+                failureStage: failureStage
             )
         }
 
@@ -701,22 +838,28 @@ actor NativeDictationSession {
                 "prefix_cache_hit": false,
             ]
             let snippets = await store.listSnippetsAsync()
-            CrashDiagnostics.breadcrumb("sess.commit.llm:\(mode)")
+            CrashDiagnostics.breadcrumb("sess.commit.llm:\(effectiveMode)")
 
             if Prompts.isNoiseOrHotwordEcho(rawText) {
+                prewarmHandle?.cancel()
                 await pipeline?.cancel()
                 pipelineCleanedUp = true
-            } else if mode == "raw" {
+            } else if effectiveMode == "raw" {
                 await pipeline?.cancel()
                 pipelineCleanedUp = true
                 preSnippetText = Prompts.deterministicCleanup(rawText)
-            } else if mode == "command" {
+            } else if effectiveMode == "command" {
                 await pipeline?.cancel()
                 pipelineCleanedUp = true
+                if let coldLLMGate, !(await llm.isRunning) {
+                    let allowed = await coldLLMGate.waitUntilColdLLMAllowed()
+                    guard allowed else { throw CancellationError() }
+                }
                 let res = try await llm.commandRewrite(
-                    selectedText: selectedText,
+                    selectedText: effectiveSelectedText,
                     instruction: rawText,
-                    terms: llmTerms
+                    terms: llmTerms,
+                    coldStartGate: coldLLMGate
                 )
                 preSnippetText = res.cleanText
                 llmInfo = [
@@ -726,17 +869,24 @@ actor NativeDictationSession {
                     "cached_prefix_tokens": res.cachedPrefixTokens,
                     "prefix_cache_hit": res.prefixCacheHit,
                 ]
-            } else if let pipeline {
+            } else if let pipeline, effectiveMode == "clean" {
                 let (cleaned, pInfo) = try await pipeline.finalize(rawText)
                 pipelineCleanedUp = true
                 preSnippetText = cleaned
                 llmInfo = pInfo
             } else {
+                await pipeline?.cancel()
+                pipelineCleanedUp = true
+                if let coldLLMGate, !(await llm.isRunning) {
+                    let allowed = await coldLLMGate.waitUntilColdLLMAllowed()
+                    guard allowed else { throw CancellationError() }
+                }
                 let res = try await llm.cleanup(
                     rawText: rawText,
                     terms: llmTerms,
                     style: style,
-                    context: context
+                    context: effectiveContext,
+                    coldStartGate: coldLLMGate
                 )
                 preSnippetText = res.cleanText
                 llmInfo = [
@@ -748,7 +898,7 @@ actor NativeDictationSession {
                 ]
             }
 
-            let cleanText = mode == "command" || preSnippetText.isEmpty
+            let cleanText = effectiveMode == "command" || preSnippetText.isEmpty
                 ? preSnippetText : Prompts.applySnippets(preSnippetText, snippets: snippets)
             let releaseE2EMS = ((CFAbsoluteTimeGetCurrent() - tRelease) * 1000.0 * 10).rounded() / 10
             timings["release_e2e_ms"] = releaseE2EMS
@@ -788,6 +938,7 @@ actor NativeDictationSession {
     func cancel() async {
         isClosed = true
         isCommitting = true
+        prewarmHandle?.cancel()
         pcmPumpTask?.cancel()
         pcmPumpTask = nil
         relayTask?.cancel()

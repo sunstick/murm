@@ -159,7 +159,8 @@ actor NativeLLMService {
 
     func ensureStarted(
         warmTerms: [String]? = nil,
-        onStatus: (@Sendable (String) -> Void)? = nil
+        onStatus: (@Sendable (String) -> Void)? = nil,
+        coldStartGate: ColdLLMGate? = nil
     ) async throws {
         if isRemote {
             return
@@ -171,6 +172,22 @@ actor NativeLLMService {
         if let existing = startTask {
             _ = try await existing.value
             return
+        }
+
+        // Atomic cold-start admission inside the actor so an earlier `isRunning` probe that went
+        // stale (e.g. idle unload) or a cancelled gate can never trigger an un-gated launch.
+        if let coldStartGate {
+            let allowed = await coldStartGate.waitUntilColdLLMAllowed()
+            guard allowed else { throw CancellationError() }
+            try Task.checkCancellation()
+            if isRunning {
+                lastUsedAt = Date()
+                return
+            }
+            if let existing = startTask {
+                _ = try await existing.value
+                return
+            }
         }
 
         let task = Task<LocalEndpoint, Error> {
@@ -426,7 +443,8 @@ actor NativeLLMService {
         terms: [String],
         style: String = "default",
         context: String = "",
-        maxTokens: Int? = nil
+        maxTokens: Int? = nil,
+        coldStartGate: ColdLLMGate? = nil
     ) async throws -> LLMCleanupResult {
         inFlightRequests += 1
         defer {
@@ -434,7 +452,7 @@ actor NativeLLMService {
             lastUsedAt = Date()
         }
 
-        try await ensureStarted()
+        try await ensureStarted(coldStartGate: coldStartGate)
         let msgs = Prompts.buildCleanupMessages(
             rawText: rawText,
             terms: terms,
@@ -469,7 +487,8 @@ actor NativeLLMService {
         selectedText: String,
         instruction: String,
         terms: [String],
-        maxTokens: Int? = nil
+        maxTokens: Int? = nil,
+        coldStartGate: ColdLLMGate? = nil
     ) async throws -> LLMCleanupResult {
         inFlightRequests += 1
         defer {
@@ -477,7 +496,7 @@ actor NativeLLMService {
             lastUsedAt = Date()
         }
 
-        try await ensureStarted()
+        try await ensureStarted(coldStartGate: coldStartGate)
         let msgs = Prompts.buildCommandMessages(
             selectedText: selectedText,
             instruction: instruction,

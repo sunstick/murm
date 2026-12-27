@@ -97,7 +97,127 @@ private final class GateQueueSignal: @unchecked Sendable {
     }
 }
 
+#if CAPTURE_RACE_CHECKS
+@main
+enum CaptureRaceChecks {
+    enum Stop: CaseIterable { case cancel, release, tapTwo, longStop, resumeStop }
+
+    @MainActor
+    static func checkPendingStart(_ action: Stop) async throws {
+        let audio = AudioCapture()
+        let token: UInt64 = 1
+        if action == .resumeStop {
+            try await audio.startAsync(sessionToken: token)
+            let paused = await audio.stopAndFlushTailToCallbackWithStatusAsync(sessionToken: token)
+            precondition(paused && !audio.hasLiveInput)
+        }
+
+        // Queue the next MainActor event before starting, and prevent the device from opening
+        // until the stop has cancelled the pending request. A missed stop fails the token check.
+        audio.testLifecycleQueue.suspend()
+        let nextEvent = Task { @MainActor in
+            precondition(audio.reservedToken == token, "Stop arrived before reservation: \(action)")
+            switch action {
+            case .cancel:
+                audio.stop(sessionToken: token)
+            case .release:
+                let drained = await audio.stopAndDrainTailWithStatusAsync(sessionToken: token)
+                precondition(!drained.timedOut && drained.data.isEmpty)
+            case .tapTwo:
+                audio.stop(sessionToken: token)
+                try await audio.startAsync(sessionToken: token + 1)
+                audio.stop(sessionToken: token)
+                precondition(audio.reservedToken == token + 1 && audio.hasLiveInput)
+                audio.stop(sessionToken: token + 1)
+            case .longStop, .resumeStop:
+                let ok = await audio.stopAndFlushTailToCallbackWithStatusAsync(sessionToken: token)
+                precondition(ok)
+            }
+        }
+        do {
+            try await audio.startAsync(sessionToken: token)
+            preconditionFailure("Pending start survived \(action)")
+        } catch is CancellationError {}
+        audio.testLifecycleQueue.resume()
+        try await nextEvent.value
+        precondition(!audio.hasLiveInput && audio.reservedToken == nil, "Leaked input after \(action)")
+    }
+
+    static func checkJoinedFlush() async throws {
+        let audio = AudioCapture()
+        let tail = Data(repeating: 0x77, count: 1600)
+        let received = LockedBox<[Data]>([])
+        audio.onPCMChunk = { data, token in
+            precondition(token == 5)
+            received.withLock { $0.append(data) }
+        }
+        try await audio.startAsync(sessionToken: 5)
+        audio.testLifecycleQueue.suspend() // Disposal cannot win the drain.
+        let admitted = DispatchSemaphore(value: 0)
+        let allowEnqueue = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let accepted = audio.admitTestBuffer(tail) {
+                admitted.signal()
+                precondition(allowEnqueue.wait(timeout: .now() + 8) == .success)
+            }
+            precondition(accepted)
+        }
+        precondition(admitted.wait(timeout: .now() + 2) == .success)
+        let returned = DispatchSemaphore(value: 0)
+        @Sendable func flush() async -> Bool {
+            let ok = await audio.stopAndFlushTailToCallbackWithStatusAsync(sessionToken: 5)
+            returned.signal()
+            precondition(received.withLock { $0 == [tail] }, "Sink finished before tail delivery")
+            return ok
+        }
+        let pause = Task.detached { await flush() }
+        let stop = Task.detached { await flush() }
+        precondition(audio.flushJoined.wait(timeout: .now() + 2) == .success)
+        // Hold admission past the default 1.5 s teardown timeout. Neither caller may finish.
+        precondition(returned.wait(timeout: .now() + 1.7) == .timedOut)
+        allowEnqueue.signal()
+        let (pauseOK, stopOK) = await (pause.value, stop.value)
+        precondition(!pauseOK && !stopOK)
+        audio.testLifecycleQueue.resume()
+        precondition(!audio.hasLiveInput)
+        precondition(received.withLock { $0 == [tail] }, "Late disposal duplicated the tail")
+        print("Joined pause and stop delivered 1,600/1,600 bytes once before either returned")
+    }
+
+    static func main() async throws {
+        for action in Stop.allCases {
+            for _ in 0..<100 { try await checkPendingStart(action) }
+            print("Queued \(action) leaked 0/100 fake inputs")
+        }
+        try await checkJoinedFlush()
+    }
+}
+#else
 private struct SimulatedCommitError: Error {}
+
+// tests/run.sh builds only the runtime sources. Compile the production capture orchestration
+// separately with a fake input device so these races are checked without microphone permission.
+private func runCaptureRaceChecks() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let executable = directory.appendingPathComponent("capture-checks")
+    let source = "macos/Sources/MurmApp"
+    let compiler = Process()
+    compiler.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    compiler.arguments = [
+        "swiftc", "-D", "CAPTURE_RACE_CHECKS", #filePath, "\(source)/AudioCapture.swift",
+        "\(source)/Runtime/CaptureStartupMetrics.swift", "-o", executable.path
+    ]
+    try compiler.run()
+    compiler.waitUntilExit()
+    precondition(compiler.terminationStatus == 0, "Cannot compile capture race checks")
+    let checks = Process()
+    checks.executableURL = executable
+    try checks.run()
+    checks.waitUntilExit()
+    precondition(checks.terminationStatus == 0, "Capture race checks failed")
+}
 
 @main
 enum RuntimeChecks {
@@ -1318,6 +1438,599 @@ enum RuntimeChecks {
             precondition(ed.inlineSessionID == nil && !ed.isSubmitting)
         }
 
-        print("Pipeline, glossary guard, snippets, metrics, and long recording checks passed")
+        // MARK: - Rev 4 Startup Metrics, Admission Fence, ColdLLMGate, DeferredContextBox & Lifecycle Coordinator
+
+        // 1. CaptureAdmissionFence + CapturePCMBufferState
+        do {
+            // 1a. Barrier at admission/enqueue boundary with stalled disposal:
+            //     accepted 1,600B buffer is delivered once; post-deactivation callback produces NO enqueue and NO ready report.
+            let fence = CaptureAdmissionFence()
+            fence.activate(captureGen: 1)
+
+            let enqueueEntered = DispatchSemaphore(value: 0)
+            let allowEnqueueFinish = DispatchSemaphore(value: 0)
+            let enqueueCount = LockedBox<Int>(0)
+            let acceptedCount = LockedBox<Int>(0)
+            let deliveredBytes = LockedBox<Int>(0)
+            let pcmState = LockedBox<CapturePCMBufferState>(CapturePCMBufferState(chunkByteSize: 3200))
+            pcmState.withLock { $0.resetForCapture(captureGen: 1, sessionToken: 42) }
+
+            let metricsForFence = AudioStartupMetricsBox(openStartedAt: 100.0, sampleRate: 16_000, deviceName: "Built-in", transportType: "built-in")
+            let reqForFence = AudioStartRequest(openDeadline: 103.0, metricsBox: metricsForFence)
+            _ = reqForFence.beginAttempt(attemptID: 1, deviceName: "Built-in", transportType: "built-in")
+            _ = reqForFence.markQueueStarted(attemptID: 1, at: 100.01)
+
+            let cb1Done = DispatchSemaphore(value: 0)
+            let cb1Accepted = LockedBox<Bool>(false)
+            let sample1600 = Data(repeating: 0x11, count: 1600)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = fence.admitAndEnqueue(
+                    captureGen: 1,
+                    onEnqueue: {
+                        enqueueEntered.signal()
+                        allowEnqueueFinish.wait()
+                        enqueueCount.withLock { $0 += 1 }
+                        let chunks = pcmState.withLock { $0.append(data: sample1600, captureGen: 1, sessionToken: 42) }
+                        deliveredBytes.withLock { $0 += chunks.reduce(0) { $0 + $1.count } }
+                    },
+                    onAccepted: {
+                        acceptedCount.withLock { $0 += 1 }
+                        _ = reqForFence.observeBuffer(attemptID: 1, sampleCount: 800, firstNonZeroSampleIndex: 0, at: 100.05)
+                    }
+                )
+                cb1Accepted.withLock { $0 = ok }
+                cb1Done.signal()
+            }
+
+            precondition(enqueueEntered.wait(timeout: .now() + 2.0) == .success)
+
+            let deactivateFinished = LockedBox<Bool>(false)
+            let deactivateDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let removed = fence.deactivate(captureGen: 1)
+                precondition(removed)
+                deactivateFinished.withLock { $0 = true }
+                deactivateDone.signal()
+            }
+
+            // Deactivation must wait behind the admitted callback holding admissionLock.
+            try await Task.sleep(nanoseconds: 30_000_000)
+            precondition(!deactivateFinished.withLock { $0 })
+
+            allowEnqueueFinish.signal()
+            precondition(cb1Done.wait(timeout: .now() + 2.0) == .success)
+            precondition(deactivateDone.wait(timeout: .now() + 2.0) == .success)
+            precondition(cb1Accepted.withLock { $0 })
+            precondition(enqueueCount.withLock { $0 } == 1)
+            precondition(acceptedCount.withLock { $0 } == 1)
+
+            // Post-deactivation callback must be rejected cleanly with zero enqueue and zero accepted.
+            let cb2Accepted = fence.admitAndEnqueue(
+                captureGen: 1,
+                onEnqueue: { enqueueCount.withLock { $0 += 1 } },
+                onAccepted: { acceptedCount.withLock { $0 += 1 } }
+            )
+            precondition(!cb2Accepted)
+            precondition(enqueueCount.withLock { $0 } == 1)
+            precondition(acceptedCount.withLock { $0 } == 1)
+
+            // Accepted 1,600B buffer is drained exactly once.
+            let drained1 = pcmState.withLock { $0.drain(matchingGen: 1) }
+            precondition(drained1?.tail.count == 1600 && drained1?.token == 42)
+            precondition(drained1?.tail == sample1600)
+            precondition(deliveredBytes.withLock { $0 } == 0)
+            precondition(pcmState.withLock { $0.drain(matchingGen: 1) } == nil)
+
+            // Rejected-before-any-callback scenario must produce NO ready report.
+            let fenceReject = CaptureAdmissionFence()
+            let boxReject = AudioStartupMetricsBox(openStartedAt: 200.0, sampleRate: 16_000)
+            let reqReject = AudioStartRequest(openDeadline: 203.0, metricsBox: boxReject)
+            _ = reqReject.beginAttempt(attemptID: 1, deviceName: "Test Mic", transportType: "usb")
+            _ = reqReject.markQueueStarted(attemptID: 1, at: 200.01)
+            fenceReject.activate(captureGen: 9)
+            precondition(fenceReject.deactivate(captureGen: 9))
+            var rejectedEnqueued = false
+            let lateOK = fenceReject.admitAndEnqueue(
+                captureGen: 9,
+                onEnqueue: { rejectedEnqueued = true },
+                onAccepted: {
+                    _ = reqReject.observeBuffer(attemptID: 1, sampleCount: 800, firstNonZeroSampleIndex: 0, at: 200.02)
+                }
+            )
+            precondition(!lateOK && !rejectedEnqueued)
+            precondition(!reqReject.isSettled && boxReject.snapshot().readyAt == nil && boxReject.snapshot().firstCallbackAt == nil)
+
+            // 1b. Delayed old drain completion after same-sink resume (gen 1 vs gen 2, same sinkID == 7)
+            var bufState = CapturePCMBufferState(chunkByteSize: 3200)
+            bufState.resetForCapture(captureGen: 1, sessionToken: 7)
+            precondition(bufState.append(data: Data(repeating: 0xAA, count: 1600), captureGen: 1, sessionToken: 7).isEmpty)
+            // Same sink resumed for gen 2 before gen 1's delayed drain runs.
+            bufState.resetForCapture(captureGen: 2, sessionToken: 7)
+            let gen2Part1 = Data(repeating: 0xBB, count: 1600)
+            let gen2Part2 = Data(repeating: 0xCC, count: 2400)
+            precondition(bufState.append(data: gen2Part1, captureGen: 2, sessionToken: 7).isEmpty)
+            // Delayed gen 1 append and drain must be ignored completely.
+            precondition(bufState.append(data: Data(repeating: 0xDD, count: 1600), captureGen: 1, sessionToken: 7).isEmpty)
+            precondition(bufState.drain(matchingGen: 1) == nil)
+            // gen 2 emits one 3,200B chunk and retains exact 800B tail.
+            let gen2Chunks = bufState.append(data: gen2Part2, captureGen: 2, sessionToken: 7)
+            precondition(gen2Chunks.count == 1 && gen2Chunks[0].count == 3200)
+            let gen2Tail = bufState.drain(matchingGen: 2)
+            precondition(gen2Tail?.token == 7 && gen2Tail?.tail.count == 800)
+            precondition(gen2Chunks[0] + gen2Tail!.tail == gen2Part1 + gen2Part2)
+            precondition(bufState.drain(matchingGen: 2) == nil)
+
+            // 1c. Concurrent flush join: only one drain wins for matchingGen.
+            let sharedBuf = LockedBox<CapturePCMBufferState>(CapturePCMBufferState(chunkByteSize: 3200))
+            sharedBuf.withLock {
+                $0.resetForCapture(captureGen: 5, sessionToken: 99)
+                _ = $0.append(data: Data(repeating: 0x5A, count: 1600), captureGen: 5, sessionToken: 99)
+            }
+            async let flushA: (tail: Data, token: UInt64)? = Task.detached { sharedBuf.withLock { $0.drain(matchingGen: 5) } }.value
+            async let flushB: (tail: Data, token: UInt64)? = Task.detached { sharedBuf.withLock { $0.drain(matchingGen: 5) } }.value
+            let (resFlushA, resFlushB) = await (flushA, flushB)
+            let nonNilFlushes = [resFlushA, resFlushB].compactMap { $0 }
+            precondition(nonNilFlushes.count == 1 && nonNilFlushes[0].tail.count == 1600 && nonNilFlushes[0].token == 99)
+        }
+
+        // 2. AudioStartRequest & AudioStartupMetricsBox
+        do {
+            // 2a. Stable outer handle across UID fallback/retry + stale attempt filtering
+            let stableBox = AudioStartupMetricsBox(openStartedAt: 500.0, sampleRate: 16_000)
+            let req = AudioStartRequest(openDeadline: 503.0, metricsBox: stableBox)
+            precondition(req.metricsBox === stableBox)
+            precondition(req.beginAttempt(attemptID: 1, deviceName: "AirPods Pro", transportType: "bluetooth"))
+            precondition(req.markQueueStarted(attemptID: 1, at: 500.05) == nil)
+            precondition(req.observeBuffer(attemptID: 1, sampleCount: 800, firstNonZeroSampleIndex: nil, at: 500.08) == nil)
+
+            // Fallback to built-in mic (attemptID 2)
+            precondition(req.beginAttempt(attemptID: 2, deviceName: "MacBook Pro Mic", transportType: "built-in"))
+            // Stale attemptID 1 callbacks/timers/failures must be rejected.
+            precondition(req.markQueueStarted(attemptID: 1, at: 500.10) == nil)
+            precondition(req.observeBuffer(attemptID: 1, sampleCount: 800, firstNonZeroSampleIndex: 0, at: 500.11) == nil)
+            precondition(!req.onReadinessTimeout(attemptID: 1, at: 500.35).won)
+            precondition(!req.fail(error: SimulatedCommitError(), attemptID: 1).won)
+            precondition(!req.isSettled)
+
+            // Early callback latched before markQueueStarted on attempt 2 (138ms leading zeros = 2,208 samples @ 16kHz)
+            precondition(req.observeBuffer(attemptID: 2, sampleCount: 1600, firstNonZeroSampleIndex: nil, at: 500.14) == nil)
+            precondition(req.observeBuffer(attemptID: 2, sampleCount: 800, firstNonZeroSampleIndex: 608, at: 500.19) == nil)
+            // No continuation registered yet -> settles internally and latches result for registerContinuation.
+            precondition(req.markQueueStarted(attemptID: 2, at: 500.20) == nil)
+            precondition(req.isSettled)
+            let latchedReport = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<AudioCaptureStartReport, Error>) in
+                let resume = req.registerContinuation(cont)
+                precondition(resume != nil)
+                resume?()
+            }
+            let report = req.settledReport!
+            precondition(latchedReport == report)
+            precondition(req.metricsBox === stableBox)
+            precondition(report.deviceName == "MacBook Pro Mic" && report.transportType == "built-in")
+            precondition(report.readyReason == .firstNonZero)
+            precondition(report.leadingZeroSamples == 2208)
+            precondition(report.totalSamplesObserved == 2400)
+            precondition(report.sawNonZero && !report.leadingZeroIncomplete)
+
+            // Flat JSON-safe DictationStartupTelemetry round-trip (138.0ms leading zeros)
+            let tel = DictationStartupTelemetry(
+                pressAt: 499.95,
+                micOpenStartedAt: 500.0,
+                captureReport: report,
+                axContextMS: 12.34,
+                axTimedOut: false,
+                hudShownAt: 499.98
+            )
+            let tDict = tel.toTimingsDict()
+            precondition(JSONSerialization.isValidJSONObject(tDict))
+            let jsonData = try JSONSerialization.data(withJSONObject: tDict)
+            let decoded = try JSONSerialization.jsonObject(with: jsonData) as! [String: Any]
+            precondition(decoded["audio_device_name"] as? String == "MacBook Pro Mic")
+            precondition(decoded["audio_transport"] as? String == "built-in")
+            precondition(decoded["audio_ready_reason"] as? String == "first_nonzero")
+            precondition(decoded["leading_zero_samples"] as? Int == 2208)
+            precondition(decoded["leading_zero_ms"] as? Double == 138.0)
+            precondition(decoded["leading_zero_incomplete"] == nil)
+            precondition(decoded["ax_context_ms"] as? Double == 12.3)
+            precondition(decoded["ax_timed_out"] == nil)
+            precondition(decoded["mic_open_start_ms"] as? Double == 50.0)
+            precondition(decoded["hud_show_ms"] as? Double == 30.0)
+
+            // 2b. All-zero at readiness timeout -> .firstCallback + post-readiness updates + leading_zero_incomplete
+            let zeroBox = AudioStartupMetricsBox(openStartedAt: 600.0, sampleRate: 16_000)
+            let zeroReq = AudioStartRequest(openDeadline: 603.0, metricsBox: zeroBox)
+            precondition(zeroReq.beginAttempt(attemptID: 1, deviceName: "USB Mic", transportType: "usb"))
+            precondition(zeroReq.markQueueStarted(attemptID: 1, at: 600.02) == nil)
+            precondition(zeroReq.observeBuffer(attemptID: 1, sampleCount: 800, firstNonZeroSampleIndex: nil, at: 600.07) == nil)
+            let zeroReady = zeroReq.onReadinessTimeout(attemptID: 1, at: 600.27)
+            precondition(zeroReady.won && zeroReady.resume == nil)
+            precondition(zeroReq.isSettled && zeroReq.settledReport?.readyReason == .firstCallback)
+            let snapAt250 = zeroBox.snapshot()
+            precondition(snapAt250.readyReason == .firstCallback && snapAt250.leadingZeroIncomplete)
+            precondition(snapAt250.leadingZeroSamples == 800 && snapAt250.totalSamplesObserved == 800)
+            // Post-readiness updates MUST NOT freeze at 250ms!
+            precondition(zeroReq.observeBuffer(attemptID: 1, sampleCount: 800, firstNonZeroSampleIndex: nil, at: 600.32) == nil)
+            let snapAllZero = zeroBox.snapshot()
+            precondition(snapAllZero.leadingZeroSamples == 1600 && snapAllZero.totalSamplesObserved == 1600 && snapAllZero.leadingZeroIncomplete)
+            let partialTel = DictationStartupTelemetry(pressAt: 599.99, micOpenStartedAt: 600.0, captureReport: snapAllZero)
+            let partialDict = partialTel.toTimingsDict()
+            precondition(JSONSerialization.isValidJSONObject(partialDict))
+            precondition(partialDict["leading_zero_incomplete"] as? Bool == true)
+            precondition(partialDict["mic_first_nonzero_ms"] == nil)
+            precondition(partialDict["ax_context_ms"] == nil && partialDict["hud_show_ms"] == nil)
+            // Later non-zero sample clears leadingZeroIncomplete and records firstNonZeroAt.
+            precondition(zeroReq.observeBuffer(attemptID: 1, sampleCount: 800, firstNonZeroSampleIndex: 200, at: 600.37) == nil)
+            let snapLaterNZ = zeroBox.snapshot()
+            precondition(snapLaterNZ.leadingZeroSamples == 1800 && snapLaterNZ.totalSamplesObserved == 2400)
+            precondition(snapLaterNZ.sawNonZero && !snapLaterNZ.leadingZeroIncomplete && snapLaterNZ.firstNonZeroAt == 600.37)
+
+            // 2c. Zero callbacks at timeout -> .timeoutNoAudio failure (NEVER signals ready)
+            let noAudioBox = AudioStartupMetricsBox(openStartedAt: 700.0, sampleRate: 16_000)
+            let noAudioReq = AudioStartRequest(openDeadline: 703.0, metricsBox: noAudioBox)
+            precondition(noAudioReq.beginAttempt(attemptID: 1, deviceName: "Dead Mic", transportType: "virtual"))
+            precondition(noAudioReq.markQueueStarted(attemptID: 1, at: 700.01) == nil)
+            let noAudioTimeout = noAudioReq.onReadinessTimeout(attemptID: 1, at: 700.26)
+            precondition(noAudioTimeout.won && noAudioTimeout.resume == nil)
+            precondition(noAudioReq.isSettled && noAudioReq.settledReport == nil)
+            var noAudioThrew = false
+            do {
+                _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<AudioCaptureStartReport, Error>) in
+                    let resume = noAudioReq.registerContinuation(cont)
+                    precondition(resume != nil)
+                    resume?()
+                }
+            } catch {
+                noAudioThrew = true
+            }
+            precondition(noAudioThrew)
+            let noAudioSnap = noAudioBox.snapshot()
+            precondition(noAudioSnap.readyReason == .timeoutNoAudio && noAudioSnap.readyAt == nil)
+            let failTel = DictationStartupTelemetry(
+                pressAt: 699.98,
+                micOpenStartedAt: 700.0,
+                captureReport: noAudioSnap,
+                axContextMS: Double.nan,
+                axTimedOut: true
+            )
+            let failDict = failTel.toTimingsDict()
+            precondition(JSONSerialization.isValidJSONObject(failDict))
+            precondition(failDict["audio_ready_reason"] as? String == "timeout_no_audio")
+            precondition(failDict["mic_ready_ms"] == nil)
+            precondition(failDict["ax_context_ms"] == nil && failDict["ax_timed_out"] as? Bool == true)
+
+            // 2d. Cancel latched before registerContinuation delivers CancellationError immediately.
+            var caughtPreRegCancel = false
+            do {
+                _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<AudioCaptureStartReport, Error>) in
+                    let preCancelReq = AudioStartRequest(openDeadline: 803.0, metricsBox: AudioStartupMetricsBox(openStartedAt: 800.0))
+                    _ = preCancelReq.cancel()
+                    let resume = preCancelReq.registerContinuation(cont)
+                    precondition(resume != nil)
+                    resume?()
+                }
+            } catch is CancellationError {
+                caughtPreRegCancel = true
+            }
+            precondition(caughtPreRegCancel)
+        }
+
+        // 3. ColdLLMGate
+        do {
+            precondition(!ColdLLMGate.modeNeedsLLM("raw"))
+            precondition(ColdLLMGate.modeNeedsLLM("clean"))
+            precondition(ColdLLMGate.modeNeedsLLM("command"))
+
+            let now0 = CFAbsoluteTimeGetCurrent()
+            let manualGate = ColdLLMGate(pressAt: now0, origin: .manual)
+            let manualOK = await manualGate.waitUntilColdLLMAllowed(nowFn: { now0 })
+            precondition(manualOK)
+
+            // HotkeyPressContext Equatable ignores differing fields properly and compares gate identity
+            let ctx1 = HotkeyPressContext(pressedAt: now0, appPID: 123, bundleID: "com.test", appName: "Test", pasteboardChangeCount: 5, origin: .manual, coldLLMGate: manualGate)
+            let ctx2 = HotkeyPressContext(pressedAt: now0, appPID: 123, bundleID: "com.test", appName: "Test", pasteboardChangeCount: 5, origin: .manual, coldLLMGate: manualGate)
+            let ctx3 = HotkeyPressContext(pressedAt: now0, appPID: 123, bundleID: "com.test", appName: "Test", pasteboardChangeCount: 6, origin: .manual, coldLLMGate: manualGate)
+            precondition(ctx1 == ctx2 && ctx1 != ctx3)
+
+            // 3a. 100ms Command tap -> 0 cold launches (cancelled synchronously)
+            let cmdTapStart = CFAbsoluteTimeGetCurrent()
+            let cmdTapGate = ColdLLMGate(pressAt: cmdTapStart, origin: .commandHotkey)
+            let cmdTapWait = Task { await cmdTapGate.waitUntilColdLLMAllowed() }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            cmdTapGate.cancel()
+            let cmdTapResult = await cmdTapWait.value
+            precondition(cmdTapResult == false)
+            precondition(cmdTapGate.isCancelled && !cmdTapGate.isAllowed)
+
+            // 3b. 200ms Command release -> immediately allowed
+            let cmdRelStart = CFAbsoluteTimeGetCurrent()
+            let cmdRelGate = ColdLLMGate(pressAt: cmdRelStart, origin: .commandHotkey)
+            let cmdRelWait = Task { await cmdRelGate.waitUntilColdLLMAllowed(nowFn: { cmdRelStart + 0.05 }) }
+            cmdRelGate.markReleased(at: cmdRelStart + 0.20)
+            let cmdRelResult = await cmdRelWait.value
+            precondition(cmdRelResult == true)
+            precondition(cmdRelGate.isAllowed)
+
+            // 3c. 280ms ordinary release updated synchronously at 280ms (delayed MainActor at 310ms)
+            //     stays parked until 280 + 440 = 720ms (deadline check + scaled real wait test).
+            let ordStartVirtual: Double = 100.0
+            let ordGateVirtual = ColdLLMGate(pressAt: ordStartVirtual, origin: .dictationHotkey)
+            precondition(abs(ordGateVirtual.holdColdUntilDeadline - 100.30) < 1e-6)
+            ordGateVirtual.markReleased(at: 100.28)
+            precondition(abs(ordGateVirtual.holdColdUntilDeadline - 100.72) < 1e-6)
+            precondition(!ordGateVirtual.isAllowed)
+
+            // Scaled wall-clock verification of re-evaluated release deadline
+            // (maxHold=80ms, maxGap=140ms, jitter=10ms -> initial 90ms; release at ~50ms extends to ~190ms)
+            let scaledStart = CFAbsoluteTimeGetCurrent()
+            let scaledGate = ColdLLMGate(
+                pressAt: scaledStart,
+                origin: .dictationHotkey,
+                minimumHoldSeconds: 0.016,
+                doubleTapMaxHoldSeconds: 0.08,
+                doubleTapMaxGapSeconds: 0.14,
+                holdJitterSeconds: 0.01
+            )
+            let scaledWait = Task { () -> (Bool, Double) in
+                let ok = await scaledGate.waitUntilColdLLMAllowed()
+                return (ok, CFAbsoluteTimeGetCurrent() - scaledStart)
+            }
+            try await Task.sleep(nanoseconds: 50_000_000) // release at ~50ms (<= 80ms)
+            let relAt = CFAbsoluteTimeGetCurrent()
+            scaledGate.markReleased(at: relAt)
+            let (scaledOK, scaledElapsed) = await scaledWait.value
+            precondition(scaledOK)
+            precondition(scaledElapsed >= 0.17) // parked past initial 90ms hold deadline until ~190ms
+
+            // 3d. Tap 2 at 419ms after release cancels synchronously -> 0 cold launches
+            let tap2Start = CFAbsoluteTimeGetCurrent()
+            let tap2Gate = ColdLLMGate(pressAt: tap2Start, origin: .dictationHotkey)
+            tap2Gate.markReleased(at: tap2Start + 0.10) // extends deadline to tap2Start + 0.54
+            let tap2Wait = Task { await tap2Gate.waitUntilColdLLMAllowed() }
+            try await Task.sleep(nanoseconds: 40_000_000)
+            // Verify deadline arithmetic matches 419ms < 440ms gap
+            precondition(abs(tap2Gate.holdColdUntilDeadline - (tap2Start + 0.54)) < 1e-6)
+            tap2Gate.cancel()
+            let tap2Result = await tap2Wait.value
+            precondition(tap2Result == false)
+
+            // 3e. 200ms ordinary release with no Tap 2 allows after 440ms (deadline == pressAt + 0.64)
+            let noTap2Start: Double = 200.0
+            let noTap2Gate = ColdLLMGate(pressAt: noTap2Start, origin: .dictationHotkey)
+            noTap2Gate.markReleased(at: noTap2Start + 0.20)
+            precondition(abs(noTap2Gate.holdColdUntilDeadline - 200.64) < 1e-6)
+            let noTap2Result = await noTap2Gate.waitUntilColdLLMAllowed(nowFn: { 200.64 })
+            precondition(noTap2Result == true)
+        }
+
+        // 4. DeferredContextBox, CancellablePrewarmHandle & DictationLifecycleCoordinator
+        do {
+            // 4a. Non-joining timeout on barrier-blocked AX task + single cached result
+            let axBarrier = RenameBarrier()
+            let box = DeferredContextBox(fallbackMode: "clean", defaultContextSummary: "App: Cursor") {
+                await axBarrier.enterAndWait()
+                return DictationContextSnapshot(
+                    contextSummary: "App: Cursor | Window: Late",
+                    selectedText: "late selection",
+                    effectiveMode: "command",
+                    axContextMS: 999.0,
+                    axTimedOut: false
+                )
+            }
+            precondition(box.peek() == nil)
+            let tResolve = CFAbsoluteTimeGetCurrent()
+            let timedSnap = await box.resolve(timeoutSeconds: 0.06)
+            let resolveElapsed = CFAbsoluteTimeGetCurrent() - tResolve
+            precondition(resolveElapsed < 0.5)
+            precondition(timedSnap.axTimedOut && timedSnap.contextSummary == "App: Cursor" && timedSnap.effectiveMode == "clean")
+            precondition(box.peek() == timedSnap)
+
+            // Late AX completion must be ignored; cached snapshot remains identical for all consumers.
+            axBarrier.release()
+            try await Task.sleep(nanoseconds: 30_000_000)
+            let secondRead = await box.resolve(timeoutSeconds: 0.06)
+            precondition(secondRead == timedSnap)
+
+            // Immediate box for raw / pre-resolved contexts
+            let immSnap = DictationContextSnapshot(contextSummary: "App: Notes", selectedText: "", effectiveMode: "raw", axContextMS: 3.2, axTimedOut: false)
+            let immBox = DeferredContextBox.immediate(immSnap)
+            precondition(immBox.peek() == immSnap)
+
+            // 4b. CancellablePrewarmHandle
+            let preHandle = CancellablePrewarmHandle()
+            preHandle.cancel()
+            precondition(preHandle.isCancelled)
+            let preCancelledTask = Task<Void, Never> {}
+            precondition(preHandle.attach(preCancelledTask)) // returns true -> already cancelled
+
+            let liveHandle = CancellablePrewarmHandle()
+            let cancelledObserved = LockedBox<Bool>(false)
+            let liveTask = Task<Void, Never> {
+                do {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                } catch {
+                    cancelledObserved.withLock { $0 = true }
+                }
+            }
+            precondition(!liveHandle.attach(liveTask))
+            liveHandle.cancel()
+            await liveTask.value
+            precondition(cancelledObserved.withLock { $0 })
+
+            // 4c. DictationLifecycleCoordinator: ownership, separate auth gates, post-drain byte gating
+            var coord = DictationLifecycleCoordinator()
+            let d1 = coord.beginDictation()
+            precondition(coord.ownsAudio(ownerID: d1.audioOwnerID))
+            precondition(coord.authorizeQueueStartSessionCreation(sessionID: d1.sessionID))
+            precondition(!coord.authorizeQueueStartSessionCreation(sessionID: d1.sessionID &+ 1))
+            precondition(!coord.authorizeCommitLateSessionCreation(sessionID: d1.sessionID, capturedBytes: 4800))
+
+            precondition(coord.markRecording(sessionID: d1.sessionID))
+            precondition(coord.authorizeQueueStartSessionCreation(sessionID: d1.sessionID))
+
+            // Transition to committing
+            precondition(coord.beginCommit(sessionID: d1.sessionID))
+            precondition(!coord.authorizeQueueStartSessionCreation(sessionID: d1.sessionID))
+            precondition(!coord.authorizeCommitLateSessionCreation(sessionID: d1.sessionID, capturedBytes: 800))
+            precondition(coord.authorizeCommitLateSessionCreation(sessionID: d1.sessionID, capturedBytes: 1600))
+            coord.hasSessionStartTask = true
+            precondition(!coord.authorizeCommitLateSessionCreation(sessionID: d1.sessionID, capturedBytes: 4800))
+            coord.hasSessionStartTask = false
+            coord.hasActiveSession = true
+            precondition(!coord.authorizeCommitLateSessionCreation(sessionID: d1.sessionID, capturedBytes: 4800))
+
+            // Single-owner sink/stream transfer to long recording
+            let l1 = coord.beginLongRecording()
+            precondition(l1.sinkID != d1.sinkID && l1.audioOwnerID != d1.audioOwnerID)
+            precondition(!coord.ownsAudio(ownerID: d1.audioOwnerID))
+            precondition(coord.ownsAudio(ownerID: l1.audioOwnerID))
+
+            // Post-drain byte gating: 0, 800, 1600, 4800, drainTimedOut
+            precondition(coord.decidePostDrainAction(capturedBytes: 0, minimumBytes: 1600, drainTimedOut: false, hasSessionOrTask: false) == .abortNoAudio)
+            precondition(coord.decidePostDrainAction(capturedBytes: 800, minimumBytes: 1600, drainTimedOut: false, hasSessionOrTask: false) == .abortTooShort)
+            precondition(coord.decidePostDrainAction(capturedBytes: 1600, minimumBytes: 1600, drainTimedOut: false, hasSessionOrTask: false) == .commit(needsLateSessionCreation: true))
+            precondition(coord.decidePostDrainAction(capturedBytes: 4800, minimumBytes: 1600, drainTimedOut: false, hasSessionOrTask: true) == .commit(needsLateSessionCreation: false))
+            precondition(coord.decidePostDrainAction(capturedBytes: 0, minimumBytes: 1600, drainTimedOut: true, hasSessionOrTask: false) == .abortMicBusy)
+            precondition(coord.decidePostDrainAction(capturedBytes: 800, minimumBytes: 1600, drainTimedOut: true, hasSessionOrTask: false) == .abortMicBusy)
+            precondition(coord.decidePostDrainAction(capturedBytes: 4800, minimumBytes: 1600, drainTimedOut: true, hasSessionOrTask: true) == .commit(needsLateSessionCreation: false))
+        }
+
+        // 5. Fix Round 1 Regressions (P1 #1, P1 #3, P1 #4, P1 #5, P2)
+        do {
+            // 5a. P1 #1: Timeout boundary with a 1,600-byte tail.
+            // Normal path pauses right before entering serial pcmQueue while timeout fires;
+            // CaptureDrainClaim ensures the single winner on pcmQueue delivers all 1,600 bytes (never 0).
+            let testPCMQueue = DispatchQueue(label: "com.sunstick.murm.test.drain-race")
+            let tail1600 = Data(repeating: 0x3C, count: 1600)
+            let raceBuf = LockedBox<CapturePCMBufferState>(CapturePCMBufferState(chunkByteSize: 3200))
+            raceBuf.withLock {
+                $0.resetForCapture(captureGen: 11, sessionToken: 3)
+                _ = $0.append(data: tail1600, captureGen: 11, sessionToken: 3)
+            }
+            let claim = CaptureDrainClaim()
+            let results = LockedBox<[(data: Data, timedOut: Bool)]>([])
+            let normalPausedAtHandoff = DispatchSemaphore(value: 0)
+            let releaseNormalHandoff = DispatchSemaphore(value: 0)
+            let bothDone = DispatchGroup()
+
+            bothDone.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { bothDone.leave() }
+                normalPausedAtHandoff.signal()
+                releaseNormalHandoff.wait()
+                let wonData = testPCMQueue.sync {
+                    claim.claimAndRun {
+                        raceBuf.withLock { $0.drain(matchingGen: 11)?.tail ?? Data() }
+                    }
+                }
+                if let d = wonData {
+                    results.withLock { $0.append((data: d, timedOut: false)) }
+                }
+            }
+
+            precondition(normalPausedAtHandoff.wait(timeout: .now() + 2.0) == .success)
+            bothDone.enter()
+            testPCMQueue.async {
+                defer { bothDone.leave() }
+                let wonData = claim.claimAndRun {
+                    raceBuf.withLock { $0.drain(matchingGen: 11)?.tail ?? Data() }
+                }
+                if let d = wonData {
+                    results.withLock { $0.append((data: d, timedOut: true)) }
+                }
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+            releaseNormalHandoff.signal()
+            precondition(bothDone.wait(timeout: .now() + 2.0) == .success)
+            let finalRaceResults = results.withLock { $0 }
+            precondition(finalRaceResults.count == 1)
+            precondition(finalRaceResults[0].data == tail1600)
+            precondition(finalRaceResults[0].data.count == 1600)
+            precondition(finalRaceResults[0].timedOut == true)
+
+            // 5b. P1 #3: Generation-tagged teardown guard & sessionToken-fenced stop no-op simulation.
+            var genBuf = CapturePCMBufferState(chunkByteSize: 3200)
+            genBuf.resetForCapture(captureGen: 1, sessionToken: 1)
+            _ = genBuf.append(data: Data(repeating: 0x01, count: 1600), captureGen: 1, sessionToken: 1)
+            // gen 2 starts with sessionToken 2 before gen 1 delayed drain arrives.
+            genBuf.resetForCapture(captureGen: 2, sessionToken: 2)
+            let gen2Data = Data(repeating: 0x02, count: 1600)
+            _ = genBuf.append(data: gen2Data, captureGen: 2, sessionToken: 2)
+            // Stale gen 1 drain returns nil and leaves gen 2 intact.
+            precondition(genBuf.drain(matchingGen: 1) == nil)
+            let gen2Drained = genBuf.drain(matchingGen: 2)
+            precondition(gen2Drained?.token == 2 && gen2Drained?.tail == gen2Data)
+
+            // 5c. P1 #4: Open timeout atomicity — loses against .waitingForReadiness and .settled(.success),
+            //     wins ONLY while .opening.
+            let otBox1 = AudioStartupMetricsBox(openStartedAt: 900.0, sampleRate: 16_000)
+            let otReq1 = AudioStartRequest(openDeadline: 903.0, metricsBox: otBox1)
+            precondition(otReq1.beginAttempt(attemptID: 1, deviceName: "Built-in", transportType: "built-in"))
+            precondition(otReq1.markQueueStarted(attemptID: 1, at: 900.02) == nil)
+            // Already waitingForReadiness -> open timeout MUST lose (won == false, no invalidation)!
+            let openLostWaiting = otReq1.onOpenTimeout()
+            precondition(!openLostWaiting.won && openLostWaiting.resume == nil && !otReq1.isSettled)
+            // Buffer arrives and settles .success.
+            precondition(otReq1.observeBuffer(attemptID: 1, sampleCount: 800, firstNonZeroSampleIndex: 0, at: 900.05) == nil)
+            precondition(otReq1.isSettled && otReq1.settledReport?.readyReason == .firstNonZero)
+            // Already settled(.success) -> open timeout MUST lose!
+            let openLostSettled = otReq1.onOpenTimeout()
+            precondition(!openLostSettled.won && openLostSettled.resume == nil && otReq1.settledReport?.readyReason == .firstNonZero)
+
+            // Still .opening -> open timeout MUST win atomically and deliver openTimeoutError.
+            let otBox2 = AudioStartupMetricsBox(openStartedAt: 910.0, sampleRate: 16_000)
+            let otReq2 = AudioStartRequest(openDeadline: 913.0, metricsBox: otBox2)
+            precondition(otReq2.beginAttempt(attemptID: 1, deviceName: "Slow Mic", transportType: "usb"))
+            let openWon = otReq2.onOpenTimeout()
+            precondition(openWon.won && otReq2.isSettled && otReq2.settledReport == nil)
+            // Subsequent markQueueStarted cannot resurrect an open-timed-out request.
+            precondition(otReq2.markQueueStarted(attemptID: 1, at: 910.1) == nil)
+
+            // 5d. P1 #5 & P2: Esc cancels ColdLLMGate while AX and ASR are blocked -> 0 cold launches;
+            //     DeferredContextBox.cancel() cancels retained resolver task without joining it.
+            let escAXBarrier = RenameBarrier()
+            let resolverObservedCancel = LockedBox<Bool>(false)
+            let coldLaunchCount = LockedBox<Int>(0)
+            let escGate = ColdLLMGate(pressAt: CFAbsoluteTimeGetCurrent(), origin: .commandHotkey)
+            let escBox = DeferredContextBox(fallbackMode: "clean", defaultContextSummary: "App: Test") {
+                await escAXBarrier.enterAndWait()
+                if Task.isCancelled {
+                    resolverObservedCancel.withLock { $0 = true }
+                }
+                return DictationContextSnapshot(
+                    contextSummary: "App: Test | Window: Late",
+                    selectedText: "rewrite me",
+                    effectiveMode: "command",
+                    axContextMS: 150.0,
+                    axTimedOut: false
+                )
+            }
+            let prewarmTask = Task.detached {
+                let allowed = await escGate.waitUntilColdLLMAllowed()
+                guard allowed, !Task.isCancelled, !escGate.isCancelled else { return }
+                let _ = await escBox.resolve(timeoutSeconds: 0.5)
+                guard !Task.isCancelled, !escGate.isCancelled else { return }
+                coldLaunchCount.withLock { $0 += 1 }
+            }
+            escBox.start()
+            await escAXBarrier.waitUntilEntered()
+            // Simulate Esc while both AX and ASR are blocked.
+            escGate.cancel()
+            escBox.cancel()
+            prewarmTask.cancel()
+            await prewarmTask.value
+            precondition(escGate.isCancelled)
+            let afterCancelAllowed = await escGate.waitUntilColdLLMAllowed()
+            precondition(!afterCancelAllowed)
+            // Release barrier so detached AX finishes and verify it saw Task.isCancelled.
+            escAXBarrier.release()
+            try await Task.sleep(nanoseconds: 30_000_000)
+            precondition(resolverObservedCancel.withLock { $0 })
+            precondition(coldLaunchCount.withLock { $0 } == 0)
+
+            try runCaptureRaceChecks()
+        }
+
+        print("Pipeline, glossary guard, snippets, metrics, long recording, and startup checks passed")
     }
 }
+#endif

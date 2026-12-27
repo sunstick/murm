@@ -22,6 +22,8 @@ final class HotkeyManager {
             if isLongRecordingMode != oldValue {
                 lastQuickTapReleaseAt = 0
                 lastCarbonQuickTapReleaseAt = 0
+                pendingTap2ColdGate?.cancel()
+                pendingTap2ColdGate = nil
                 longStopPressed = false
                 longStopInvalidated = false
                 if isLongRecordingMode {
@@ -31,11 +33,15 @@ final class HotkeyManager {
         }
     }
 
-    var onPressStart: ((_ isCommand: Bool) -> Void)?
-    var onReleaseCommit: (() -> Void)?
+    var onPressStart: ((_ isCommand: Bool, _ pressContext: HotkeyPressContext) -> Void)?
+    var onReleaseCommit: ((_ releasedAt: Double) -> Void)?
     var onCancel: (() -> Void)?
-    var onLongRecordStart: (() -> Void)?
+    var onLongRecordStart: ((_ pressContext: HotkeyPressContext) -> Void)?
     var onLongRecordStop: (() -> Void)?
+
+    // Synchronous per-press cold LLM gates updated on the main run loop BEFORE DispatchQueue.main.async.
+    private var activePressColdGate: ColdLLMGate?
+    private var pendingTap2ColdGate: ColdLLMGate?
 
     // CGEventTap state
     private var eventTap: CFMachPort?
@@ -83,13 +89,17 @@ final class HotkeyManager {
     }
 
     func stop() {
+        activePressColdGate?.cancel()
+        activePressColdGate = nil
+        pendingTap2ColdGate?.cancel()
+        pendingTap2ColdGate = nil
         stopEventTap()
         stopCarbonHotKeys()
         lastQuickTapReleaseAt = 0
         lastCarbonQuickTapReleaseAt = 0
     }
 
-    func resetSessionState() {
+    func resetSessionState(cancelActiveColdGate: Bool = true, detachGate: ColdLLMGate? = nil) {
         isHeld = false
         heldWasCommand = false
         carbonHeld = false
@@ -97,6 +107,52 @@ final class HotkeyManager {
         longStopPressed = false
         longStopInvalidated = false
         unregisterEscapeHotKey()
+        // Keep `pendingTap2ColdGate` and `lastQuickTapReleaseAt` intact so quick-tap double-tap works.
+        if let gate = activePressColdGate {
+            if cancelActiveColdGate {
+                activePressColdGate = nil
+                gate.cancel()
+            } else if detachGate == nil || gate === detachGate {
+                activePressColdGate = nil
+            }
+        }
+    }
+
+    /// Captures frontmost app identity, pasteboard change count, and (for hotkey dictations)
+    /// a synchronous `ColdLLMGate` directly on the main run loop before `DispatchQueue.main.async`.
+    private func capturePressContext(
+        origin: ColdLLMGateOrigin,
+        pressedAt: Double = CFAbsoluteTimeGetCurrent()
+    ) -> HotkeyPressContext {
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let gate: ColdLLMGate?
+        switch origin {
+        case .commandHotkey, .dictationHotkey:
+            if let stale = activePressColdGate {
+                activePressColdGate = nil
+                stale.cancel()
+            }
+            let created = ColdLLMGate(
+                pressAt: pressedAt,
+                origin: origin,
+                minimumHoldSeconds: minimumHoldSeconds,
+                doubleTapMaxHoldSeconds: doubleTapMaxHoldSeconds,
+                doubleTapMaxGapSeconds: doubleTapMaxGapSeconds + 0.02
+            )
+            activePressColdGate = created
+            gate = created
+        case .manual:
+            gate = nil
+        }
+        return HotkeyPressContext(
+            pressedAt: pressedAt,
+            appPID: frontmost?.processIdentifier,
+            bundleID: frontmost?.bundleIdentifier ?? "",
+            appName: frontmost?.localizedName ?? "",
+            pasteboardChangeCount: NSPasteboard.general.changeCount,
+            origin: origin,
+            coldLLMGate: gate
+        )
     }
 
     // MARK: - Backend 1: Zero-Permission Carbon RegisterEventHotKey (Pure Hold-to-Talk)
@@ -203,7 +259,11 @@ final class HotkeyManager {
         if hkID.id == Self.escapeHotKeyID {
             if kind == UInt32(kEventHotKeyPressed) && carbonHeld {
                 carbonHeld = false
+                carbonHeldWasCommand = false
+                lastCarbonQuickTapReleaseAt = 0
                 unregisterEscapeHotKey()
+                activePressColdGate?.cancel()
+                activePressColdGate = nil
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()
                 }
@@ -212,7 +272,7 @@ final class HotkeyManager {
         }
 
         let isCommand = (hkID.id == Self.commandHotKeyID)
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = CFAbsoluteTimeGetCurrent()
 
         if isLongRecordingMode {
             guard !isCommand else { return }
@@ -220,6 +280,7 @@ final class HotkeyManager {
                 guard !carbonSuppressRelease else { return }
                 carbonSuppressRelease = true
                 lastCarbonQuickTapReleaseAt = 0
+                pendingTap2ColdGate = nil
                 DispatchQueue.main.async { [weak self] in
                     self?.onLongRecordStop?()
                 }
@@ -234,17 +295,24 @@ final class HotkeyManager {
             if !isCommand, lastCarbonQuickTapReleaseAt > 0, (now - lastCarbonQuickTapReleaseAt) <= doubleTapMaxGapSeconds {
                 lastCarbonQuickTapReleaseAt = 0
                 carbonSuppressRelease = true
+                pendingTap2ColdGate?.cancel()
+                pendingTap2ColdGate = nil
+                activePressColdGate?.cancel()
+                activePressColdGate = nil
+                let ctx = capturePressContext(origin: .manual, pressedAt: now)
                 DispatchQueue.main.async { [weak self] in
-                    self?.onLongRecordStart?()
+                    self?.onLongRecordStart?(ctx)
                 }
                 return
             }
+            pendingTap2ColdGate = nil
             carbonHeld = true
             carbonHeldWasCommand = isCommand
             carbonPressedAt = now
             registerEscapeHotKey()
+            let ctx = capturePressContext(origin: isCommand ? .commandHotkey : .dictationHotkey, pressedAt: now)
             DispatchQueue.main.async { [weak self] in
-                self?.onPressStart?(isCommand)
+                self?.onPressStart?(isCommand, ctx)
             }
         } else if kind == UInt32(kEventHotKeyReleased) {
             if carbonSuppressRelease {
@@ -256,19 +324,30 @@ final class HotkeyManager {
             carbonHeld = false
             carbonHeldWasCommand = false
             unregisterEscapeHotKey()
-            let heldFor = now - carbonPressedAt
+            let releasedAt = now
+            let heldFor = releasedAt - carbonPressedAt
             if !wasCommand && heldFor <= doubleTapMaxHoldSeconds {
-                lastCarbonQuickTapReleaseAt = now
+                lastCarbonQuickTapReleaseAt = releasedAt
             } else {
                 lastCarbonQuickTapReleaseAt = 0
             }
             if heldFor < minimumHoldSeconds {
+                activePressColdGate?.cancel()
+                activePressColdGate = nil
+                pendingTap2ColdGate = nil
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()
                 }
             } else {
+                activePressColdGate?.markReleased(at: releasedAt)
+                if !wasCommand && heldFor <= doubleTapMaxHoldSeconds {
+                    pendingTap2ColdGate = activePressColdGate
+                } else {
+                    pendingTap2ColdGate = nil
+                }
+                activePressColdGate = nil
                 DispatchQueue.main.async { [weak self] in
-                    self?.onReleaseCommit?()
+                    self?.onReleaseCommit?(releasedAt)
                 }
             }
         }
@@ -333,6 +412,8 @@ final class HotkeyManager {
                 CGEvent.tapEnable(tap: tap, enable: true)
             } else {
                 let wasHeld = isHeld
+                activePressColdGate?.cancel()
+                activePressColdGate = nil
                 stopEventTap()
                 if wasHeld {
                     DispatchQueue.main.async { [weak self] in
@@ -359,6 +440,8 @@ final class HotkeyManager {
                 isHeld = false
                 heldWasCommand = false
                 lastQuickTapReleaseAt = 0
+                activePressColdGate?.cancel()
+                activePressColdGate = nil
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()
                 }
@@ -382,7 +465,7 @@ final class HotkeyManager {
             return
         }
 
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = CFAbsoluteTimeGetCurrent()
 
         if isLongRecordingMode {
             if pressedNow {
@@ -401,6 +484,7 @@ final class HotkeyManager {
                     longStopInvalidated = false
                     if shouldStop {
                         lastQuickTapReleaseAt = 0
+                        pendingTap2ColdGate = nil
                         DispatchQueue.main.async { [weak self] in
                             self?.onLongRecordStop?()
                         }
@@ -415,16 +499,23 @@ final class HotkeyManager {
             if !isCommand, lastQuickTapReleaseAt > 0, (now - lastQuickTapReleaseAt) <= doubleTapMaxGapSeconds {
                 lastQuickTapReleaseAt = 0
                 suppressReleaseForLongToggle = true
+                pendingTap2ColdGate?.cancel()
+                pendingTap2ColdGate = nil
+                activePressColdGate?.cancel()
+                activePressColdGate = nil
+                let ctx = capturePressContext(origin: .manual, pressedAt: now)
                 DispatchQueue.main.async { [weak self] in
-                    self?.onLongRecordStart?()
+                    self?.onLongRecordStart?(ctx)
                 }
                 return
             }
+            pendingTap2ColdGate = nil
             isHeld = true
             heldWasCommand = isCommand
             pressStartedAt = now
+            let ctx = capturePressContext(origin: isCommand ? .commandHotkey : .dictationHotkey, pressedAt: now)
             DispatchQueue.main.async { [weak self] in
-                self?.onPressStart?(isCommand)
+                self?.onPressStart?(isCommand, ctx)
             }
         } else if !pressedNow {
             if suppressReleaseForLongToggle {
@@ -435,19 +526,30 @@ final class HotkeyManager {
             let wasCommand = heldWasCommand
             isHeld = false
             heldWasCommand = false
-            let heldFor = now - pressStartedAt
+            let releasedAt = now
+            let heldFor = releasedAt - pressStartedAt
             if !wasCommand && heldFor <= doubleTapMaxHoldSeconds {
-                lastQuickTapReleaseAt = now
+                lastQuickTapReleaseAt = releasedAt
             } else {
                 lastQuickTapReleaseAt = 0
             }
             if heldFor < minimumHoldSeconds {
+                activePressColdGate?.cancel()
+                activePressColdGate = nil
+                pendingTap2ColdGate = nil
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()
                 }
             } else {
+                activePressColdGate?.markReleased(at: releasedAt)
+                if !wasCommand && heldFor <= doubleTapMaxHoldSeconds {
+                    pendingTap2ColdGate = activePressColdGate
+                } else {
+                    pendingTap2ColdGate = nil
+                }
+                activePressColdGate = nil
                 DispatchQueue.main.async { [weak self] in
-                    self?.onReleaseCommit?()
+                    self?.onReleaseCommit?(releasedAt)
                 }
             }
         }

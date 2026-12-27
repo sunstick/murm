@@ -364,7 +364,7 @@ struct MenuBarView: View {
                         Image(systemName: controller.isLongPaused ? "play.fill" : "pause.fill")
                     }
                     .controlSize(.small)
-                    .disabled(controller.isTogglingLongPause)
+                    .disabled(controller.isOpeningLongMic || controller.isTogglingLongPause || controller.isLongFinalizing)
                     .help(controller.isLongPaused ? "Resume recording" : "Pause recording")
 
                     Button {
@@ -422,13 +422,11 @@ struct MenuBarView: View {
     }
 
     private var isRecordingNow: Bool {
-        if case .recording = controller.hudPhase { return true }
-        return false
+        controller.isRecording
     }
 
     private var isFinalizingNow: Bool {
-        if case .finalizing = controller.hudPhase { return true }
-        return false
+        controller.isFinalizing
     }
 
     private func workerRow(
